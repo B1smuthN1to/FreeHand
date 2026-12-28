@@ -29,6 +29,7 @@ KEY_SERVICES = {
     "openrouter": ("OpenRouter", providers.CHAT, "OPENROUTER_API_KEY"),
     "aimlapi": ("AI/ML API", providers.CHAT, "AIMLAPI_API_KEY"),
     "gemini": ("Google Gemini", providers.CHAT, "GEMINI_API_KEY"),
+    "gemini-native": ("Google Gemini (/v1beta)", providers.GEMINI, "GEMINI_API_KEY"),
     "deepseek": ("DeepSeek", providers.CHAT, "DEEPSEEK_API_KEY"),
     "kimi": ("Moonshot Kimi", providers.CHAT, "MOONSHOT_API_KEY"),
     "kimi-cn": ("Moonshot Kimi (CN)", providers.CHAT, "MOONSHOT_API_KEY"),
@@ -418,6 +419,9 @@ def cmd_models(args: argparse.Namespace) -> int:
                     return 1
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
                           for m in session.refresh_models(key, base, name, timeout=5)]
+            elif name == providers.GEMINI:
+                models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
+                          for m in session.refresh_models(key or "", base, name, timeout=5)]
             else:
                 models = auth.list_models(key, base)
     except Exception as exc:  # noqa: BLE001  (a sign-in problem, the network, a service without a model list)
@@ -436,6 +440,17 @@ def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
         return [str(b.get("content") or "") for i in items
                 if i.get("role") == "user" and isinstance(i.get("content"), list)
                 for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
+    if prov_name == providers.GEMINI:
+        out = []
+        for i in items:
+            if i.get("role") != "user" or not isinstance(i.get("parts"), list):
+                continue
+            for p in i["parts"]:
+                fr = p.get("functionResponse") if isinstance(p, dict) else None
+                if isinstance(fr, dict):
+                    resp = fr.get("response")
+                    out.append(str(resp.get("output") or "") if isinstance(resp, dict) else str(resp or ""))
+        return out
     return [str(i.get("content") or "") for i in items if i.get("role") == "tool"]
 
 

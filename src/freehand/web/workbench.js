@@ -2155,7 +2155,8 @@
       profileName.setAttribute("aria-label", "Connection name");
       let makeDefault = false, removeKey = false;
       const protocols = { "openai-responses": "OpenAI Responses", "openai-chat": "OpenAI Chat Completions",
-        anthropic: "Anthropic Messages", copilot: "GitHub Copilot (official SDK)" };
+        anthropic: "Anthropic Messages", gemini: "Google Gemini (/v1beta)",
+        copilot: "GitHub Copilot (official SDK)" };
       const provider = select(data.providers.map((p) => [p, protocols[p] || p]), values.provider || "openai-responses");
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
@@ -2491,7 +2492,8 @@
         }
         next.model_options = Object.keys(overrides).length ? overrides : null;
         const name = next.gateway?.api_key_env || next.api_key_env
-          || (next.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY");
+          || (next.provider === "anthropic" ? "ANTHROPIC_API_KEY"
+            : next.provider === "gemini" ? "GEMINI_API_KEY" : "OPENAI_API_KEY");
         if (key.value && !/^[A-Z_][A-Z0-9_]{0,100}$/.test(name)) {
           throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY.",
             "请使用大写密钥变量名，例如 CUSTOM_API_KEY。"));

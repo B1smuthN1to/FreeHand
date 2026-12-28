@@ -249,6 +249,8 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         return urlparse_host(base)
     if provider == "anthropic":
         return "Anthropic API"
+    if provider == providers.GEMINI:
+        return "Google Gemini API"
     if provider == "openai-chat":
         for spec in session.SERVICES.values():
             if spec["provider"] == provider and str(spec.get("api_base") or "").rstrip("/") == base:
@@ -276,6 +278,10 @@ def plan_text(agent: Agent) -> str:
         key = key_text(env)
         return (f"Anthropic API{via} · {key}" if key else f"Anthropic API · {unnamed}" if unnamed
                 else "Anthropic API · no key: freehand login anthropic")
+    if provider == providers.GEMINI:
+        key = key_text(env)
+        return (f"Google Gemini API{via} · {key}" if key else f"Google Gemini API · {unnamed}" if unnamed
+                else "Google Gemini API · no key: freehand login gemini-native")
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
     if provider == "openai-chat":
@@ -294,7 +300,7 @@ def user_item_text(item: Any) -> str:
     """The text of a message the person sent (any provider's format); "" for other items."""
     if not isinstance(item, dict) or item.get("role") != "user":
         return ""
-    content = item.get("content")
+    content = item.get("content") if "content" in item else item.get("parts")
     if isinstance(content, str):
         return content
     return " ".join(str(b.get("text", "")) for b in content or [] if isinstance(b, dict))
@@ -1394,6 +1400,8 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
         return {"role": "assistant", "content": text}
     if provider == providers.ANTHROPIC:
         return {"role": "assistant", "content": [{"type": "text", "text": text}]}
+    if provider == providers.GEMINI:
+        return {"role": "model", "parts": [{"text": text}]}
     return None
 
 
@@ -3606,6 +3614,11 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
             raise connections.DiscoveryGuidance("No Anthropic API key: `freehand login anthropic` saves one "
                                                 f"(or set ${cfg.get('api_key_env')}).")
         return [m["slug"] for m in session.refresh_models(key, cfg["api_base"], provider, timeout=5)]
+    if provider == providers.GEMINI:
+        if not key and str(cfg.get("api_base") or "").rstrip("/") == providers.Gemini.api_base:
+            raise connections.DiscoveryGuidance("No Gemini API key: `freehand login gemini-native` saves one "
+                                                f"(or set ${cfg.get('api_key_env')}).")
+        return [m["slug"] for m in session.refresh_models(key or "", cfg["api_base"], provider, timeout=5)]
     can_list = key or provider == "openai-chat" or cfg.get("auth") == "none"
     return [m["slug"] for m in auth.list_models(key, cfg["api_base"])] if can_list else []
 

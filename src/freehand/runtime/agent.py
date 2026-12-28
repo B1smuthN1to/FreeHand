@@ -227,7 +227,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "_doc": {
         "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
-        "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
+        "provider": ("openai-responses | anthropic | openai-chat | gemini: "
+                     "the API, and the native format of transcript.json"),
         "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
         "auth": "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there "
                 "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
@@ -1615,7 +1616,7 @@ class Agent:
         self._check_cancel()
         # A recovery can replace content or remove fields in place. Keep the rollback history untouched.
         kept = [item.copy() for item in prepared["kept"]]
-        if self.provider.name in (_providers.ANTHROPIC, _providers.RESPONSES):
+        if self.provider.name in (_providers.ANTHROPIC, _providers.RESPONSES, _providers.GEMINI):
             # Signed thinking and encrypted reasoning belong to the prefix the summary replaced.
             self.provider.strip_reasoning(kept)
         replacement = [self.provider.user([{"type": "input_text", "text":

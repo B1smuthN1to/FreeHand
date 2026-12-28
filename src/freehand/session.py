@@ -25,7 +25,7 @@ from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persiste
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
-                  providers.COPILOT: "auto"}
+                  providers.GEMINI: "gemini-4-neon", providers.COPILOT: "auto"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
@@ -62,6 +62,10 @@ SERVICES: dict[str, dict[str, Any]] = {
     "gemini": {"label": "Google Gemini", "provider": providers.CHAT, "api_key_env": "GEMINI_API_KEY",
                "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
                "model": "gemini-4-neon"},
+    "gemini-native": {"label": "Google Gemini (/v1beta)", "provider": providers.GEMINI,
+                      "api_key_env": "GEMINI_API_KEY",
+                      "api_base": "https://generativelanguage.googleapis.com/v1beta",
+                      "model": "gemini-4-neon"},
     "deepseek": {"label": "DeepSeek", "provider": providers.CHAT, "api_key_env": "DEEPSEEK_API_KEY",
                  "api_base": "https://api.deepseek.com/v1", "model": "deepseek-v4-pro"},
     "kimi": {"label": "Moonshot Kimi", "provider": providers.CHAT, "api_key_env": "MOONSHOT_API_KEY",
@@ -506,6 +510,9 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         hint = "ANTHROPIC_API_KEY" if env == "ANTHROPIC_API_KEY" else "the configured key variable"
         return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {hint}.\n"
                 "(Claude subscriptions cannot be used; Claude models need an API key.)")
+    if name == providers.GEMINI:
+        hint = "GEMINI_API_KEY" if env == "GEMINI_API_KEY" else "the configured key variable"
+        return f"No Gemini API key. Save one with `freehand login gemini-native`, or set {hint}."
     if mode == "chatgpt":
         return "Not signed in with ChatGPT. Run `freehand login`."
     hint = "OPENAI_API_KEY" if env == "OPENAI_API_KEY" else "the configured key variable"
@@ -552,6 +559,8 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
             # One page is enough for discovery; iterating the SDK pager can issue unbounded requests.
             models = [{"slug": m.id, "display_name": m.display_name, "context_window": m.max_input_tokens,
                        "visibility": "list"} for m in client.models.list(limit=1000).data]
+    elif provider == providers.GEMINI:
+        models = providers.gemini_list_models(token or None, api_base, timeout=timeout)
     else:
         data = auth.get_json(f"{api_base.rstrip('/')}/models", token, timeout=timeout)
         models = data.get("models") or [

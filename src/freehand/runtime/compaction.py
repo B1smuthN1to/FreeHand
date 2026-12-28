@@ -110,7 +110,8 @@ def text(content: Any) -> str:
     if not isinstance(content, list):
         return ""
     return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict)
-                   and p.get("type") in ("text", "input_text", "output_text"))
+                   and p.get("type") in (None, "text", "input_text", "output_text")
+                   and not p.get("thought"))
 
 
 def estimate(value: Any) -> int:
@@ -120,10 +121,10 @@ def estimate(value: Any) -> int:
         if isinstance(v, list):
             return sum(chars(x) for x in v)
         if isinstance(v, dict):
-            if v.get("type") in ("image", "input_image", "image_url"):
+            if v.get("type") in ("image", "input_image", "image_url") or "inlineData" in v or "fileData" in v:
                 return 4800
             return sum(chars(x) for k, x in v.items()
-                       if k not in ("id", "signature", "encrypted_content", "thought_signature"))
+                       if k not in ("id", "signature", "encrypted_content", "thought_signature", "thoughtSignature"))
         return 0
     return (chars(value) + 3) // 4
 
@@ -164,16 +165,27 @@ def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
             calls.append(block.get("id"))
         elif block.get("type") == "tool_result":
             results.append(block.get("tool_use_id"))
+    for part in item.get("parts") or []:
+        if not isinstance(part, dict):
+            continue
+        if isinstance(part.get("functionCall"), dict):
+            calls.append(part["functionCall"].get("id"))
+        elif isinstance(part.get("functionResponse"), dict):
+            results.append(part["functionResponse"].get("id"))
     return calls, results
+
+
+def _item_body(item: dict[str, Any]) -> Any:
+    return item.get("content") if "content" in item else item.get("parts")
 
 
 def user_start(item: dict[str, Any]) -> bool:
     return (item.get("role") == "user" and not calls_and_results(item)[1]
-            and not text(item.get("content")).startswith(("[harness]", PREFIX)))
+            and not text(_item_body(item)).startswith(("[harness]", PREFIX)))
 
 
 def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | None:
-    previous = text(items[0].get("content")) if items else ""
+    previous = text(_item_body(items[0])) if items else ""
     start = int(previous.startswith(PREFIX) and previous.endswith(SUFFIX))
     previous = previous[len(PREFIX):-len(SUFFIX)] if start else ""
     pending: set[str] = set()
@@ -181,10 +193,10 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | N
     for i, item in enumerate(items):
         calls, results = calls_and_results(item)
         before = items[i - 1] if i else {}
-        assistant = item.get("role") == "assistant" or item.get("type") in ("reasoning", "function_call")
+        assistant = item.get("role") in ("assistant", "model") or item.get("type") in ("reasoning", "function_call")
         # Responses separates one assistant output into reasoning, text and call items; keep that group whole.
         continuation = (before.get("type") in ("reasoning", "function_call") or
-                        before.get("role") == "assistant")
+                        before.get("role") in ("assistant", "model"))
         if i >= start and not pending and not results and (user_start(item) or (assistant and not continuation)):
             valid.append(i)
         pending.update(calls)
@@ -221,6 +233,12 @@ def serialize(items: list[dict[str, Any]], provider: Any) -> str:
         except ImportError:
             from providers import to_responses
         items = to_responses(items)
+    elif provider.name == "gemini":
+        try:
+            from .providers import gemini_to_responses
+        except ImportError:
+            from providers import gemini_to_responses
+        items = gemini_to_responses(items)
     lines = []
     for item in items:
         kind = item.get("type")

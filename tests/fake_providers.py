@@ -185,3 +185,60 @@ class FakeChat(_Server):
             _sse(handler, [(None, c) for c in chunks] + [(None, "[DONE]")])
 
         super().__init__(respond)
+
+
+class FakeGemini(_Server):
+    """Scripted Gemini Developer API (/v1beta generateContent / streamGenerateContent?alt=sse).
+    Each entry is a dict {"parts": list, "finish": str, "block_reason": str, "usage": dict, "model": str},
+    ("error", status, payload), ("json", entry), ("chunks", list_of_dicts), or a callable taking the request body."""
+
+    def __init__(self, script, usage=None, model="gemini-4-neon"):
+        self.script = list(script)
+        self.default_usage = usage
+        self.default_model = model
+
+        def respond(handler, k, body):
+            entry = self.script[k] if k < len(self.script) else {"parts": [{"text": "script exhausted"}]}
+            if callable(entry):
+                entry = entry(body)
+            if isinstance(entry, tuple) and entry and entry[0] == "error":
+                send_json(handler, entry[1], entry[2])
+                return
+            if isinstance(entry, tuple) and entry and entry[0] == "chunks":
+                _sse(handler, [(None, c) for c in entry[1]])
+                return
+            raw = entry[1] if isinstance(entry, tuple) and entry and entry[0] == "json" else entry
+            u = raw.get("usage") if raw.get("usage") is not None else (
+                dict(self.default_usage) if self.default_usage is not None else {
+                    "promptTokenCount": 1000 + k,
+                    "cachedContentTokenCount": 800,
+                    "candidatesTokenCount": 20,
+                    "thoughtsTokenCount": 10,
+                }
+            )
+            payload = {"modelVersion": raw.get("model") or self.default_model, "usageMetadata": u}
+            if raw.get("block_reason"):
+                payload["promptFeedback"] = {"blockReason": raw["block_reason"]}
+            else:
+                payload["candidates"] = [{
+                    "content": {"role": "model", "parts": raw.get("parts") or []},
+                    "finishReason": raw.get("finish", "STOP"),
+                }]
+            if isinstance(entry, tuple) and entry and entry[0] == "json":
+                send_json(handler, 200, payload)
+                return
+            chunks = []
+            parts = raw.get("parts") or []
+            if raw.get("block_reason"):
+                chunks.append({"promptFeedback": {"blockReason": raw["block_reason"]},
+                               "modelVersion": payload["modelVersion"], "usageMetadata": u})
+            else:
+                for p in parts:
+                    chunks.append({"candidates": [{"content": {"role": "model", "parts": [p]}}],
+                                   "modelVersion": payload["modelVersion"]})
+                chunks.append({"candidates": [{"content": {"role": "model", "parts": []},
+                                               "finishReason": raw.get("finish", "STOP")}],
+                               "modelVersion": payload["modelVersion"], "usageMetadata": u})
+            _sse(handler, [(None, c) for c in chunks])
+
+        super().__init__(respond)
