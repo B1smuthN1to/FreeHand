@@ -67,6 +67,10 @@
       "description": "Brief progress reports. On by default in interactive sessions, off in headless runs.",
       "type": "boolean"
     },
+    "request_user_input": {
+      "description": "Let the model ask structured questions in the terminal, browser and desktop app.",
+      "type": "boolean", "default": true
+    },
     "next_question": {
       "description": "Suggest a follow-up question in web and desktop with an extra model call.",
       "type": "boolean", "default": false
@@ -175,6 +179,10 @@
           }
         }
       }
+    },
+    "cache_instructions": {
+      "description": "Send fixed instructions as the first developer message for GPT-6.3 Astra prompt caching.",
+      "type": "boolean", "default": false
     },
     "cache_keepalive_s": {
       "description": "Anthropic cache refresh interval during commands. Zero or null disables it.",
