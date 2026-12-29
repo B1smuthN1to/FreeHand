@@ -9,8 +9,7 @@
   let clockTimer = 0;
   let lastSession = null;
 
-  const zh = () => document.documentElement.lang === "zh-CN";
-  const tr = (en, cn) => (zh() && cn ? cn : en);
+  const label = (text) => (window.freehandI18n ? window.freehandI18n.translate(text) : text);
 
   const shortClock = (since) => {
     const t = Math.max(0, Math.floor(Date.now() / 1000 - since));
@@ -30,14 +29,14 @@
   const statusLabel = (node) => {
     const st = node?.busy ? "running" : (node?.status || "idle");
     return ({
-      running: tr("Running", "运行中"),
-      replied: tr("Done", "已完成"),
-      done: tr("Done", "已完成"),
-      error: tr("Failed", "失败"),
-      failed: tr("Failed", "失败"),
-      interrupted: tr("Stopped", "已停止"),
-      timeout: tr("Timed out", "超时"),
-      idle: tr("Idle", "空闲"),
+      running: label("Running"),
+      replied: label("Done"),
+      done: label("Done"),
+      error: label("Failed"),
+      failed: label("Failed"),
+      interrupted: label("Stopped"),
+      timeout: label("Timed out"),
+      idle: label("Idle"),
     })[st] || st.replace(/_/g, " ");
   };
 
@@ -45,7 +44,7 @@
     if (!item) return "";
     if (item.last_turn?.text) return String(item.last_turn.text);
     if (item.busy && item.doing) {
-      return String(item.doing.label || item.doing.text || item.doing.kind || tr("Working…", "运行中…"));
+      return String(item.doing.label || item.doing.text || item.doing.kind || label("Working…"));
     }
     return "";
   };
@@ -115,11 +114,11 @@
       else headerBtn.append(icon("agents"));
       const countText = rootRunning > 0
         ? `${rootRunning}/${rootTotal}`
-        : (rootTotal === 1 ? tr("1 subagent", "1 个子代理") : tr(`${rootTotal} subagents`, `${rootTotal} 个子代理`));
+        : (rootTotal === 1 ? "1 subagent" : `${rootTotal} subagents`);
       headerBtn.append(el("span", "", countText));
       headerBtn.classList.toggle("active", view.drawer === "subagents");
       headerBtn.setAttribute("aria-pressed", String(view.drawer === "subagents"));
-      headerBtn.title = tr("Browse subagent tree and live previews", "浏览子代理树与最新回复预览");
+      headerBtn.title = "Browse subagent tree and live previews";
     }
 
     const crumb = $("crumb");
@@ -129,15 +128,15 @@
       crumb.classList.remove("raw");
       crumb.replaceChildren();
       for (const anc of ancestors) {
-        const link = el("button", "crumb-link", anc.title || anc.id);
+        const link = el("button", "crumb-link raw", anc.title || anc.id);
         link.type = "button";
-        link.title = tr(`Open ${anc.title || anc.id}`, `打开 ${anc.title || anc.id}`);
+        link.title = `Open ${anc.title || anc.id}`;
         link.addEventListener("click", () => navigate(anc.id));
         crumb.append(link, el("span", "crumb-sep", "›"));
       }
       const badge = el("span", "subagent-depth", ancestors.length > 1
-        ? tr(`Subagent · L${ancestors.length}`, `子代理 · L${ancestors.length}`)
-        : tr("Subagent", "子代理"));
+        ? `Subagent · L${ancestors.length}`
+        : "Subagent");
       crumb.append(badge);
     } else {
       crumb.classList.remove("subagent-crumbs");
@@ -246,7 +245,7 @@
       clock.dataset.since = String(node.since);
       side.append(clock);
     } else if (node.depth === 0) {
-      side.append(el("span", "sub-pill", tr("Root", "主会话")));
+      side.append(el("span", "sub-pill", "Root"));
     } else {
       side.append(el("span", `sub-status ${kind}`, statusLabel(node)));
     }
@@ -266,8 +265,8 @@
     if (descCount > 0) {
       const running = node.subagent_counts?.running || 0;
       metaParts.push(running > 0
-        ? tr(`${running}/${descCount} child running`, `${running}/${descCount} 子代理运行中`)
-        : tr(`${descCount} child`, `${descCount} 个子代理`));
+        ? `${running}/${descCount} child running`
+        : `${descCount} child`);
     }
     const meta = metaParts.length && !compact ? el("div", "sub-node-meta", metaParts.join(" · ")) : null;
 
@@ -283,7 +282,7 @@
     if (node.busy && !compact) {
       const stop = el("button", "icon sub-stop");
       stop.type = "button";
-      stop.title = tr("Stop subagent", "停止子代理");
+      stop.title = "Stop subagent";
       stop.setAttribute("aria-label", stop.title);
       stop.append(icon("stop"));
       stop.addEventListener("click", guard(async (event) => {
@@ -335,7 +334,7 @@
     const tools = [];
     const refresh = el("button", "icon");
     refresh.type = "button";
-    refresh.title = tr("Refresh subagents", "刷新子代理");
+    refresh.title = "Refresh subagents";
     refresh.setAttribute("aria-label", refresh.title);
     refresh.append(icon("refresh"));
     refresh.addEventListener("click", () => loadTree(view.session, { force: true }));
@@ -343,7 +342,7 @@
 
     const rootRunning = data?.tree?.subagent_counts?.running || 0;
     if (rootRunning > 0 && data?.root_id) {
-      const stopAll = el("button", "quiet", tr("Stop all", "全部停止"));
+      const stopAll = el("button", "quiet", "Stop all");
       stopAll.type = "button";
       stopAll.addEventListener("click", guard(async () => {
         stopAll.disabled = true;
@@ -354,22 +353,21 @@
 
     const wrap = el("div", "sub-drawer");
     if (!data) {
-      wrap.append(el("div", "empty", tr("Loading subagents…", "正在加载子代理…")));
+      wrap.append(el("div", "empty", "Loading subagents…"));
     } else if (!data.tree || (!data.tree.children?.length && !data.ancestors?.length)) {
-      wrap.append(panelEmpty("agents", tr("No subagents yet", "暂无子代理"),
-        tr("Subagents spawned by this session or its children appear here with live previews.",
-          "此会话或其子代理派生的子代理及最新预览会显示在这里。")));
+      wrap.append(panelEmpty("agents", "No subagents yet",
+        "Subagents spawned by this session or its children appear here with live previews."));
     } else {
       const counts = data.tree.subagent_counts || { total: 0, running: 0, failed: 0 };
       const summary = el("div", "sub-summary", [
-        tr(`${counts.total} total`, `共 ${counts.total} 个`),
-        counts.running ? tr(`${counts.running} running`, `${counts.running} 个运行中`) : "",
-        counts.failed ? tr(`${counts.failed} failed`, `${counts.failed} 个失败`) : "",
+        `${counts.total} total`,
+        counts.running ? `${counts.running} running` : "",
+        counts.failed ? `${counts.failed} failed` : "",
       ].filter(Boolean).join(" · "));
       wrap.append(summary, treeNodeEl(data.tree, { preserveDrawer: true }));
     }
     const scrollTop = view.drawer === "subagents" ? $("drawer-body").scrollTop : 0;
-    openDrawer("subagents", tr("Subagents", "子代理"), tools, [wrap]);
+    openDrawer("subagents", "Subagents", tools, [wrap]);
     $("drawer-body").scrollTop = scrollTop;
     if (rootRunning > 0) startClock();
   }
@@ -389,10 +387,10 @@
     }
     const summary = el("summary");
     const title = name === "spawn_subagent"
-      ? (args?.title || String(args?.task || "").split("\n")[0].slice(0, 72) || tr("Subagent", "子代理"))
-      : name === "wait_subagent" ? tr("Wait for subagent", "等待子代理")
-      : name === "stop_subagent" ? tr("Stop subagent", "停止子代理")
-      : tr("List subagents", "查看子代理");
+      ? (args?.title || String(args?.task || "").split("\n")[0].slice(0, 72) || "Subagent")
+      : name === "wait_subagent" ? "Wait for subagent"
+      : name === "stop_subagent" ? "Stop subagent"
+      : "List subagents";
     const labelWrap = el("span", "cmd description sub-tool-label");
     labelWrap.append(icon("agents"), el("span", "sub-tool-title", title));
     const status = el("span", "status", "running");
@@ -440,7 +438,7 @@
     if (targetId) {
       const kind = statusKind(merged);
       head.append(makeDot(kind), el("span", "sub-inline-title", merged.title || targetId));
-      const openBtn = el("button", "sub-open-btn", tr("Open →", "打开 →"));
+      const openBtn = el("button", "sub-open-btn", "Open →");
       openBtn.type = "button";
       openBtn.addEventListener("click", (event) => {
         event.stopPropagation();
@@ -452,7 +450,7 @@
       box.classList.toggle("running", Boolean(merged.busy));
       box.classList.toggle("failed", kind === "failed");
     } else if (Array.isArray(merged.subagents)) {
-      head.append(el("span", "sub-inline-title", tr("Subagents snapshot", "子代理快照")));
+      head.append(el("span", "sub-inline-title", "Subagents snapshot"));
     }
 
     const preview = previewText(merged) || (merged.reply ? String(merged.reply).slice(0, 220) : "");
@@ -466,8 +464,8 @@
     if (desc > 0) {
       const running = merged.subagent_counts?.running || 0;
       parts.push(running > 0
-        ? tr(`↳ ${running}/${desc} subagents running`, `↳ ${running}/${desc} 个子代理运行中`)
-        : tr(`↳ ${desc} subagents`, `↳ ${desc} 个子代理`));
+        ? `↳ ${running}/${desc} subagents running`
+        : `↳ ${desc} subagents`);
     }
     meta.textContent = parts.join(" · ");
     meta.hidden = !parts.length;
@@ -522,9 +520,9 @@
       toggle.type = "button";
       const isOpen = expanded.has(s.id);
       toggle.setAttribute("aria-expanded", String(isOpen));
-      toggle.title = tr("Toggle subagents", "展开或收起子代理");
-      const label = counts.running > 0 ? `${counts.running}/${counts.total}` : String(counts.total);
-      toggle.append(icon("chev"), el("span", "", label));
+      toggle.title = "Toggle subagents";
+      const badgeLabel = counts.running > 0 ? `${counts.running}/${counts.total}` : String(counts.total);
+      toggle.append(icon("chev"), el("span", "", badgeLabel));
       toggle.addEventListener("click", (event) => {
         event.stopPropagation();
         if (expanded.has(s.id)) expanded.delete(s.id);
@@ -554,7 +552,7 @@
     const data = cache.get(sid);
     const box = el("div", "sub-side-tree");
     if (!data?.tree?.children?.length) {
-      if (!data) box.append(el("div", "sub-side-empty", tr("Loading…", "加载中…")));
+      if (!data) box.append(el("div", "sub-side-empty", label("Loading…")));
       else return;
     } else {
       for (const child of data.tree.children) {
