@@ -50,6 +50,7 @@ const ICONS = {
   wrap: "M4 6h16M4 12h12.5a3 3 0 0 1 0 6H13M15 16l-2 2 2 2M4 18h5",
   checkCircle: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM8.5 12.5l2.5 2.5 4.5-5",
   alert: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7.5v5.5M12 16.5h.01",
+  agents: "M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5",
 };
 const icon = (name) => {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -976,6 +977,7 @@ function liveLabel() {
 }
 
 function addTool(name, args) {
+  if (window.freehandSubagents?.isTool(name)) return window.freehandSubagents.buildTool(name, args);
   const box = step("tool", "running");
   const run = box.parentNode;
   if (!run.classList.contains("cmds")) {
@@ -1029,6 +1031,7 @@ function addTool(name, args) {
 }
 
 function endTool(tool, data) {
+  if (tool.subagentTool && window.freehandSubagents) return window.freehandSubagents.finishTool(tool, data);
   tool.box.classList.remove("running");
   const stopped = data.status === "stopped";
   tool.box.classList.toggle("stopped", stopped);
@@ -2017,7 +2020,11 @@ function showEvent(ev) {
       if (!ev.state?.retry) clearRetry();
       if (ev.state?.retry && atWork(ev.state)) retryState(ev.state.retry);
       if (ev.state?.transport_notice && atWork(ev.state)) transportNotice(ev.state.transport_notice);
-      if (ev.type === "idle") { pollOverview(true); refreshChanged(); }
+      if (ev.type === "idle") {
+        pollOverview(true);
+        refreshChanged();
+        window.freehandSubagents?.onEvent(ev);
+      }
       if (ev.problem) notice(ev.problem);           // a model chosen mid-turn that could not be set
       break;
     case "user":
@@ -2241,6 +2248,9 @@ function showEvent(ev) {
     }
     case "flags":                                     // pinned or archived in another tab
       setState(ev.state);
+      break;
+    case "subagents_changed":
+      if (!view.replaying) window.freehandSubagents?.onEvent(ev);
       break;
     case "interrupt":
       closeBlocks();
@@ -3338,9 +3348,12 @@ function projectMatches(p, q) {
 
 function drawProjectName() {
   const state = view.state, crumb = $("crumb");
-  crumb.classList.toggle("raw", Boolean(state && state.project !== null));
-  crumb.textContent = state ? (state.project === null ? "No project" : projectName(state.project || state.cwd)) : "";
-  crumb.title = state?.cwd || "";
+  if (!state?.ancestors?.length) {
+    crumb.classList.toggle("raw", Boolean(state && state.project !== null));
+    crumb.textContent = state ? (state.project === null ? "No project" : projectName(state.project || state.cwd)) : "";
+    crumb.title = state?.cwd || "";
+  }
+  window.freehandSubagents?.drawHeader();
   const label = !view.session && log.querySelector(".welcome .where b");
   if (label && place()) label.textContent = projectName(place());
 }
@@ -3788,7 +3801,7 @@ function sessionRow(s, meta = sessionTime(s), project = false) {
       if (next) next.focus(); else if (event.key === "ArrowUp" && !find.parentNode.hidden) find.focus();
     }
   });
-  return row;
+  return window.freehandSubagents?.decorateSidebarRow ? window.freehandSubagents.decorateSidebarRow(row, s) : row;
 }
 
 // When the rows are out of sight, working takes priority over finished but unread.
@@ -4093,7 +4106,11 @@ function drawSessionLists() {
         || projectMatches(p, q)).map((s) => [s, p.name])).sort((a, b) => b[0].asked - a[0].asked);
     for (const [s, name] of hits) {
       const row = results.appendChild(sessionRow(s, name, true));
-      if (s.line) { row.classList.add("hit"); row.querySelector(".name").after(hitLine(s.line, q, 12)); }
+      const target = row.matches?.(".row") ? row : row.querySelector(".row");
+      if (s.line && target) {
+        target.classList.add("hit");
+        target.querySelector(".name")?.after(hitLine(s.line, q, 12));
+      }
     }
     if (!hits.length && !named.length) results.append(el("div", "empty", found ? "No session matches." : "Searching…"));
     drawActivity();
@@ -4667,6 +4684,7 @@ function drawOpening(data, opened = false) {
   setState(null);
   drawHistory(data.history, atWork(data.state), data.older, data.previews);
   setState(data.state);
+  if (typeof window !== "undefined") window.freehandSubagents?.onSessionOpened(data);
   if (data.returned?.length) restoreFollowups(data.returned, opened);
   view.replyTurn = data.said_turn;
   if (data.said) show({ type: "text", delta: data.said, buffered: true });

@@ -809,6 +809,7 @@ class Agent:
             self.user = "the current user"
         self.provider: Any = _providers.get(None)
         self.user_input: Any = None  # only interfaces that can collect answers install this tool
+        self.subagents: Any = None   # optional host-provided subagent spawning and tracking tool
         self._interactive = True
 
     @property
@@ -820,6 +821,8 @@ class Agent:
         specs = tool_specs(self.user, interactive=self._interactive)
         if self._user_input_enabled:
             specs.append(self.user_input.spec)
+        if self._interactive and self.subagents is not None:
+            specs.extend(self.subagents.specs)
         return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
@@ -986,8 +989,14 @@ class Agent:
         # the API whose format transcript.json is in.
         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
-        if self._user_input_enabled:
-            self.prompt = self.prompt.replace("Tool: bash.", "Tools: bash, request_user_input.", 1)
+        if self._interactive:
+            names = ["bash"]
+            if self._user_input_enabled:
+                names.append("request_user_input")
+            if self.subagents is not None:
+                names.extend(spec["name"] for spec in self.subagents.specs)
+            if len(names) > 1:
+                self.prompt = self.prompt.replace("Tool: bash.", f"Tools: {', '.join(names)}.", 1)
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1983,7 +1992,7 @@ class Agent:
         # A session can move between an interactive interface and a headless script.
         if self._interactive != interactive:
             self._interactive = interactive
-            if self.user_input is not None:
+            if self.user_input is not None or self.subagents is not None:
                 self.load_prompt()
         persistent = self.cfg.get("reasoning_effort") == "persistent"
         deadline = latest_deadline(self.items) if persistent and not interactive else None
@@ -2200,6 +2209,9 @@ class Agent:
                             result = self.tool_bash(args, k)
                         elif name == "request_user_input" and self._user_input_enabled:
                             result = self.user_input(args, self._check_cancel)
+                            self.journal("tool_result", tool=name, result=result)
+                        elif interactive and self.subagents is not None and self.subagents.handles(name):
+                            result = self.subagents(name, args, self._check_cancel)
                             self.journal("tool_result", tool=name, result=result)
                         else:
                             result = f"unknown tool {name}"

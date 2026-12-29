@@ -1,0 +1,624 @@
+"""Subagent spawning, recursive parent-child tracking, and live tree snapshots.
+
+Every subagent is a regular FreeHand session directory whose ``session.json`` stores ``subagent`` lineage
+metadata (``parent_id``, ``root_id``, ``depth``) and whose parent records its child ID in
+``.state/subagents.json``. Subagents run through the same Controller class as root sessions, so the web
+interface streams and navigates them identically.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from freehand import session
+from freehand.runtime import osutil
+from freehand.runtime.agent import Cancelled
+
+DEFAULT_MAX_DEPTH = 5
+DEFAULT_WAIT_TIMEOUT_S = 300
+MAX_WAIT_TIMEOUT_S = 3600
+NOTIFY_THROTTLE_S = 0.35
+
+SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "spawn_subagent",
+        "strict": False,
+        "description": (
+            "Spawn a child FreeHand agent session to work on a focused task. The child has its own context, "
+            "tracks any subagents it spawns, and runs in parallel unless wait=true. Returns the child's "
+            "session id and status (plus its final reply and subagent tree when wait=true)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "Clear, self-contained instructions for the subagent."},
+                "title": {"type": "string", "description": "Optional short label shown in the UI (up to 80 chars)."},
+                "wait": {
+                    "type": "boolean",
+                    "description": "If true, block until the subagent finishes and return its reply (default false).",
+                },
+                "model": {"type": "string", "description": "Optional model id override; defaults to parent's model."},
+                "reasoning_effort": {
+                    "type": "string",
+                    "description": "Optional reasoning effort override for the subagent.",
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory override (must exist); defaults to parent's workdir.",
+                },
+                "max_turns": {
+                    "type": "integer",
+                    "description": "Optional maximum model turns before stopping.",
+                },
+            },
+            "required": ["task"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_subagents",
+        "strict": False,
+        "description": (
+            "List subagents spawned by this session with their live status, current activity, last-turn preview, "
+            "and (by default) their own spawned subagents recursively."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "include_descendants": {
+                    "type": "boolean",
+                    "description": "Include nested subagents spawned by children (default true).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "wait_subagent",
+        "strict": False,
+        "description": (
+            "Wait for a descendant subagent to finish (or until timeout_s elapses) and return its status, "
+            "last-turn preview, reply, and any subagents it spawned."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Session id of the descendant subagent."},
+                "timeout_s": {
+                    "type": "integer",
+                    "description": f"Maximum seconds to wait (default {DEFAULT_WAIT_TIMEOUT_S}, max {MAX_WAIT_TIMEOUT_S}).",
+                },
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "stop_subagent",
+        "strict": False,
+        "description": "Stop a running descendant subagent (and optionally its own running descendants).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Session id of the descendant subagent to stop."},
+                "include_descendants": {
+                    "type": "boolean",
+                    "description": "Also stop running subagents spawned under it (default true).",
+                },
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+TOOL_NAMES = frozenset(spec["name"] for spec in SPECS)
+
+INHERITED_CONFIG_KEYS = (
+    "provider",
+    "model",
+    "api_base",
+    "auth",
+    "api_key_env",
+    "reasoning_effort",
+    "gateway",
+    "connection_id",
+    "context_window",
+    "max_output_tokens",
+    "image_max_bytes",
+    "request_extra",
+    "model_options",
+    "service_tier",
+    "project_instructions",
+    "progress_updates",
+    "reasoning_summary",
+    "bash_timeout_s",
+    "shell_environment_policy",
+    "retry_budget_s",
+    "request_max_retries",
+    "stream_max_retries",
+    "stream_idle_timeout_ms",
+    "subagent_max_depth",
+    "pricing_per_token",
+)
+
+
+def _session_dir(sid: str) -> Path | None:
+    if not sid or "/" in sid or sid in (".", ".."):
+        return None
+    d = session.sessions_dir() / sid
+    return d if (d / "session.json").is_file() else None
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(osutil.read_text(path))
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _locked(d: Path) -> bool:
+    if not osutil.can_lock():
+        return False
+    try:
+        with session.session_lock_path(d).open("r") as stream:
+            try:
+                osutil.lock(stream, exclusive=False, blocking=False)
+                osutil.unlock(stream)
+            except BlockingIOError:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _last_assistant_reply(d: Path, limit: int = 8000) -> str:
+    """Read the last completed assistant message from the session's journal for wait_subagent results."""
+    path = d / "log" / "journal.jsonl"
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, 2)
+            start = max(0, size - 512 * 1024)
+            stream.seek(start)
+            raw = stream.read(512 * 1024)
+    except OSError:
+        return ""
+    lines = raw.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("kind") == "assistant":
+            text = str(ev.get("text") or "").strip()
+            if text:
+                return text if len(text) <= limit else text[:limit] + f"\n… [{len(text) - limit:,} more chars]"
+    return ""
+
+
+def _parse_args(name: str, args: Any) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise ValueError(f"{name}: arguments must be a JSON object")
+    return args
+
+
+def _child_overrides(parent_cfg: dict[str, Any], *, model: str | None = None,
+                     reasoning_effort: str | None = None, max_turns: int | None = None) -> dict[str, Any]:
+    overrides = {k: parent_cfg[k] for k in INHERITED_CONFIG_KEYS if k in parent_cfg}
+    overrides["max_turns"] = max_turns
+    if model:
+        overrides["model"] = model
+        gw = parent_cfg.get("gateway")
+        if isinstance(gw, dict) and gw.get("api_base"):
+            overrides.update(session.gateway_route(model, gw))
+        else:
+            overrides.pop("context_window", None)
+        overrides.update(session.model_changes({**parent_cfg, **overrides}, model))
+    if reasoning_effort:
+        overrides["reasoning_effort"] = reasoning_effort
+    return overrides
+
+
+class SubagentHost:
+    """Shared registry and coordinator for subagents spawned within one server or terminal process."""
+
+    def __init__(self, get_controller: Callable[[str], Any], controllers: dict[str, Any], *,
+                 web: bool = False) -> None:
+        self._get_controller = get_controller
+        self._controllers = controllers
+        self.web = web
+        self._lock = threading.Lock()
+        self._last_notify: dict[str, float] = {}
+
+    def is_descendant(self, ancestor_id: str, candidate_id: str) -> bool:
+        if not ancestor_id or not candidate_id or ancestor_id == candidate_id:
+            return False
+        cur = candidate_id
+        seen = {cur}
+        for _ in range(64):
+            d = _session_dir(cur)
+            if d is None:
+                return False
+            meta = session.subagent_meta(d)
+            if not meta:
+                return False
+            pid = str(meta.get("parent_id") or "")
+            if pid == ancestor_id:
+                return True
+            if not pid or pid in seen:
+                return False
+            seen.add(pid)
+            cur = pid
+        return False
+
+    def _max_depth(self, cfg: dict[str, Any]) -> int | None:
+        if "subagent_max_depth" not in cfg:
+            return DEFAULT_MAX_DEPTH
+        raw = cfg.get("subagent_max_depth")
+        if raw is None:
+            return None
+        if isinstance(raw, int) and raw >= 1:
+            return raw
+        return DEFAULT_MAX_DEPTH
+
+    def spawn(self, parent_dir: Path, parent_cwd: Path, *, task: str, title: str | None = None,
+              model: str | None = None, reasoning_effort: str | None = None, cwd: str | None = None,
+              max_turns: int | None = None, wait: bool = False,
+              check_cancel: Callable[[], None] | None = None) -> dict[str, Any]:
+        parent_cfg = _read_json(parent_dir / "config.json")
+        parent_info = _read_json(parent_dir / "session.json")
+        parent_meta = session.subagent_meta(parent_dir)
+        depth = (int(parent_meta.get("depth") or 0) if parent_meta else 0) + 1
+        root_id = str(parent_meta.get("root_id") or parent_dir.name) if parent_meta else parent_dir.name
+        cap = self._max_depth(parent_cfg)
+        if cap is not None and depth > cap:
+            raise ValueError(f"maximum subagent depth ({cap}) reached")
+
+        child_cwd = parent_cwd
+        if cwd:
+            candidate = Path(cwd).expanduser()
+            if not candidate.is_absolute():
+                candidate = parent_cwd / candidate
+            candidate = candidate.resolve()
+            if not candidate.is_dir():
+                raise ValueError(f"subagent cwd does not exist or is not a directory: {candidate}")
+            child_cwd = candidate
+
+        overrides = _child_overrides(parent_cfg, model=model, reasoning_effort=reasoning_effort, max_turns=max_turns)
+        project = session.project_path(parent_info) is not None
+        subagent_info = {
+            "parent_id": parent_dir.name,
+            "root_id": root_id,
+            "depth": depth,
+            "task": task[:400],
+            "created_at": time.time(),
+        }
+        child_dir = session.create(
+            child_cwd,
+            interactive=False,
+            overrides=overrides,
+            project=project,
+            web=self.web,
+            subagent=subagent_info,
+        )
+        chosen_title = session.clean_title(title) if title else session.clip_title(task.splitlines()[0].strip(), 60)
+        if chosen_title:
+            session.set_title(child_dir, chosen_title)
+        session.record_subagent(parent_dir, child_dir.name)
+
+        child = self._get_controller(child_dir.name)
+        child.send(task)
+        self.notify_ancestors(child_dir.name, force=True)
+
+        if wait:
+            return self.wait(parent_dir, child_dir.name, check_cancel=check_cancel, cancel_on_parent_cancel=True)
+
+        cfg = child.agent.cfg
+        return {
+            "id": child_dir.name,
+            "title": chosen_title,
+            "status": "running",
+            "busy": True,
+            "parent_id": parent_dir.name,
+            "root_id": root_id,
+            "depth": depth,
+            "model": cfg.get("model"),
+            "cwd": str(child_cwd),
+        }
+
+    def wait(self, parent_dir: Path, child_id: str, *, timeout_s: int = DEFAULT_WAIT_TIMEOUT_S,
+             check_cancel: Callable[[], None] | None = None,
+             cancel_on_parent_cancel: bool = False) -> dict[str, Any]:
+        if not self.is_descendant(parent_dir.name, child_id):
+            raise ValueError(f"subagent {child_id!r} is not a descendant of this session")
+        timeout = max(1, min(int(timeout_s), MAX_WAIT_TIMEOUT_S))
+        child = self._get_controller(child_id)
+        deadline = time.monotonic() + timeout
+        timed_out = False
+        while True:
+            if check_cancel is not None:
+                try:
+                    check_cancel()
+                except Cancelled:
+                    if cancel_on_parent_cancel:
+                        child.interrupt()
+                    raise
+            worker = child.worker
+            if not child.busy and not child.elsewhere and (worker is None or not worker.is_alive()):
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+            time.sleep(0.05)
+
+        node = self.node(child_id, include_descendants=True) or {"id": child_id}
+        d = _session_dir(child_id)
+        reply = _last_assistant_reply(d) if d else ""
+        return {
+            **node,
+            "timed_out": timed_out,
+            "reply": reply,
+        }
+
+    def stop(self, parent_dir: Path, child_id: str, *, include_descendants: bool = True,
+             allow_self: bool = False) -> dict[str, Any]:
+        if not (allow_self and child_id == parent_dir.name) and not self.is_descendant(parent_dir.name, child_id):
+            raise ValueError(f"subagent {child_id!r} is not a descendant of this session")
+        stopped: list[str] = []
+        self._stop_recursive(child_id, include_descendants=include_descendants, stopped=stopped, seen=set())
+        self.notify_ancestors(child_id, force=True)
+        return {"stopped": stopped, "id": child_id}
+
+    def _stop_recursive(self, sid: str, *, include_descendants: bool, stopped: list[str], seen: set[str]) -> None:
+        if sid in seen:
+            return
+        seen.add(sid)
+        d = _session_dir(sid)
+        if include_descendants and d is not None:
+            for cid in session.subagent_ids(d):
+                self._stop_recursive(cid, include_descendants=True, stopped=stopped, seen=seen)
+        c = self._controllers.get(sid)
+        if c is not None and c.busy:
+            c.interrupt()
+            stopped.append(sid)
+
+    def _status_of(self, sid: str, d: Path, c: Any) -> tuple[bool, str, dict[str, Any]]:
+        meta = (c.agent.meta if c is not None else None) or _read_json(d / ".state" / "meta.json")
+        busy = bool((c and (c.busy or c.elsewhere)) or (not c and _locked(d)))
+        ended = _read_json(d / ".state" / "workbench.json")
+        outcome = str(ended.get("outcome") or "")
+        status = "running" if busy else (outcome or str(meta.get("status") or "idle"))
+        if not busy and status == "running":
+            status = "interrupted"
+        return busy, status, meta
+
+    def counts(self, sid: str) -> dict[str, int]:
+        """Compact recursive counts for a session's descendants: direct, total, running, failed."""
+        d = _session_dir(sid)
+        if d is None:
+            return {"direct": 0, "total": 0, "running": 0, "failed": 0}
+        direct = session.subagent_ids(d)
+        if not direct:
+            return {"direct": 0, "total": 0, "running": 0, "failed": 0}
+        total = running = failed = 0
+        seen = {sid}
+        stack = list(direct)
+        while stack:
+            cid = stack.pop()
+            if cid in seen:
+                continue
+            seen.add(cid)
+            cd = _session_dir(cid)
+            if cd is None:
+                continue
+            total += 1
+            busy, status, _ = self._status_of(cid, cd, self._controllers.get(cid))
+            if busy:
+                running += 1
+            elif status in ("error", "failed", "interrupted"):
+                failed += 1
+            stack.extend(session.subagent_ids(cd))
+        return {"direct": len(direct), "total": total, "running": running, "failed": failed}
+
+    def node(self, sid: str, *, include_descendants: bool = True, seen: set[str] | None = None) -> dict[str, Any] | None:
+        d = _session_dir(sid)
+        if d is None:
+            return None
+        visited = set() if seen is None else seen
+        if sid in visited:
+            return None
+        visited.add(sid)
+        c = self._controllers.get(sid)
+        header = _read_json(d / "session.json")
+        cfg = (c.agent.cfg if c is not None else None) or _read_json(d / "config.json")
+        meta_sub = header.get("subagent") if isinstance(header.get("subagent"), dict) else None
+        busy, status, meta = self._status_of(sid, d, c)
+        last_turn = c.last_turn_preview() if c is not None else session.last_turn_preview(d)
+        children: list[dict[str, Any]] = []
+        child_ids = session.subagent_ids(d)
+        if include_descendants:
+            for cid in child_ids:
+                child = self.node(cid, include_descendants=True, seen=visited)
+                if child is not None:
+                    children.append(child)
+        cost = round(float(meta.get("cost_usd") or 0.0), 4) if meta.get("cost_known", True) else None
+        updated = meta.get("updated")
+        if updated is None:
+            try:
+                updated = (d / ".state" / "meta.json").stat().st_mtime
+            except OSError:
+                try:
+                    updated = (d / "session.json").stat().st_mtime
+                except OSError:
+                    updated = 0.0
+        since = (c.asked_at or c.elsewhere_since) if (c is not None and busy) else None
+        return {
+            "id": sid,
+            "title": str(header.get("title") or "") or session.first_user_text(d) or sid,
+            "parent_id": str(meta_sub.get("parent_id") or "") if meta_sub else None,
+            "root_id": str(meta_sub.get("root_id") or sid) if meta_sub else sid,
+            "depth": int(meta_sub.get("depth") or 0) if meta_sub else 0,
+            "task": str(meta_sub.get("task") or "") if meta_sub else "",
+            "created_at": meta_sub.get("created_at") if meta_sub else None,
+            "status": status,
+            "busy": busy,
+            "model": cfg.get("model") or "",
+            "turns": int(meta.get("turn") or 0),
+            "steps": int(meta.get("model_calls") or 0),
+            "commands": int(meta.get("bash_calls") or 0),
+            "cost": cost,
+            "updated": updated,
+            "since": since,
+            "doing": c.doing if (c is not None and c.busy) else None,
+            "last_turn": last_turn,
+            "subagent_counts": self.counts(sid),
+            "children": children,
+        }
+
+    def tree(self, sid: str) -> dict[str, Any]:
+        d = _session_dir(sid)
+        if d is None:
+            return {"session_id": sid, "root_id": sid, "ancestors": [], "depth": 0, "children": [], "tree": None,
+                    "counts": {"direct": 0, "total": 0, "running": 0, "failed": 0}}
+        chain = session.ancestors(d)
+        root_id = chain[0]["id"] if chain else sid
+        root_node = self.node(root_id, include_descendants=True)
+        current_node = root_node if root_id == sid else self.node(sid, include_descendants=True)
+        return {
+            "session_id": sid,
+            "root_id": root_id,
+            "ancestors": chain,
+            "depth": len(chain),
+            "children": current_node["children"] if current_node else [],
+            "tree": root_node,
+            "counts": self.counts(sid),
+        }
+
+    def notify_ancestors(self, sid: str, *, force: bool = False) -> None:
+        now = time.monotonic()
+        with self._lock:
+            last = self._last_notify.get(sid, 0.0)
+            if not force and now - last < NOTIFY_THROTTLE_S:
+                return
+            self._last_notify[sid] = now
+        d = _session_dir(sid)
+        if d is None:
+            return
+        targets = [entry["id"] for entry in session.ancestors(d)]
+        # Notify the session itself too when its own direct children changed (e.g. spawn/stop).
+        targets.append(sid)
+        seen: set[str] = set()
+        for aid in targets:
+            if aid in seen:
+                continue
+            seen.add(aid)
+            ctl = self._controllers.get(aid)
+            if ctl is None:
+                continue
+            if aid == sid and not force:
+                continue
+            try:
+                ctl.emit({"type": "subagents_changed", "source": sid, "counts": self.counts(aid)},
+                         notify_subagents=False)
+            except Exception:  # noqa: BLE001 -- notification failure must not break a running turn
+                pass
+
+
+class SubagentTool:
+    """Per-session tool adapter attached to ``Agent.subagents``."""
+
+    specs = SPECS
+
+    def __init__(self, session_dir: Path, cwd: Path, host: SubagentHost) -> None:
+        self.dir = session_dir
+        self.cwd = cwd
+        self.host = host
+
+    def handles(self, name: str | None) -> bool:
+        return name in TOOL_NAMES
+
+    def __call__(self, name: str, args: Any, check_cancel: Callable[[], None] | None = None) -> str:
+        try:
+            payload = _parse_args(name, args)
+            if name == "spawn_subagent":
+                task = str(payload.get("task") or "").strip()
+                if not task:
+                    raise ValueError("spawn_subagent requires a non-empty task")
+                raw_max = payload.get("max_turns")
+                max_turns = None
+                if raw_max is not None:
+                    if type(raw_max) is not int or raw_max < 1:
+                        raise ValueError("max_turns must be a positive integer")
+                    max_turns = raw_max
+                title = payload.get("title")
+                if title is not None and not isinstance(title, str):
+                    raise ValueError("title must be a string")
+                model = payload.get("model")
+                if model is not None and not isinstance(model, str):
+                    raise ValueError("model must be a string")
+                effort = payload.get("reasoning_effort")
+                if effort is not None and not isinstance(effort, str):
+                    raise ValueError("reasoning_effort must be a string")
+                cwd = payload.get("cwd")
+                if cwd is not None and not isinstance(cwd, str):
+                    raise ValueError("cwd must be a string")
+                wait = payload.get("wait", False)
+                if type(wait) is not bool:
+                    raise ValueError("wait must be a boolean")
+                result = self.host.spawn(
+                    self.dir,
+                    self.cwd,
+                    task=task,
+                    title=title.strip() if isinstance(title, str) and title.strip() else None,
+                    model=model.strip() if isinstance(model, str) and model.strip() else None,
+                    reasoning_effort=effort.strip() if isinstance(effort, str) and effort.strip() else None,
+                    cwd=cwd.strip() if isinstance(cwd, str) and cwd.strip() else None,
+                    max_turns=max_turns,
+                    wait=wait,
+                    check_cancel=check_cancel,
+                )
+            elif name == "list_subagents":
+                include = payload.get("include_descendants", True)
+                if type(include) is not bool:
+                    raise ValueError("include_descendants must be a boolean")
+                node = self.host.node(self.dir.name, include_descendants=include)
+                result = {
+                    "session_id": self.dir.name,
+                    "subagents": node["children"] if node else [],
+                    "counts": self.host.counts(self.dir.name),
+                }
+            elif name == "wait_subagent":
+                cid = str(payload.get("id") or "").strip()
+                if not cid:
+                    raise ValueError("wait_subagent requires a subagent id")
+                raw_timeout = payload.get("timeout_s", DEFAULT_WAIT_TIMEOUT_S)
+                if type(raw_timeout) is not int or raw_timeout < 1:
+                    raise ValueError("timeout_s must be a positive integer")
+                result = self.host.wait(self.dir, cid, timeout_s=raw_timeout, check_cancel=check_cancel)
+            elif name == "stop_subagent":
+                cid = str(payload.get("id") or "").strip()
+                if not cid:
+                    raise ValueError("stop_subagent requires a subagent id")
+                include = payload.get("include_descendants", True)
+                if type(include) is not bool:
+                    raise ValueError("include_descendants must be a boolean")
+                result = self.host.stop(self.dir, cid, include_descendants=include)
+            else:
+                raise ValueError(f"unknown subagent tool {name}")
+        except Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- return validation/spawn errors cleanly to the model
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": True, **result}, ensure_ascii=False)

@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from freehand import (__version__, attachments, connections, export, mcp, modelicons, session, session_search,
-                      snapshots, ui, usercommands, workbench)
+                      snapshots, subagents, ui, usercommands, workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, osutil, providers
@@ -318,6 +318,7 @@ class Hub:
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
+        self.subagents = subagents.SubagentHost(self.controller, self.controllers, web=True)
         self.workbench = workbench.Workbench(self)
         self.html_previews = HTMLPreviews()
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
@@ -392,7 +393,13 @@ class Hub:
                 d = session.sessions_dir() / sid
                 if "/" in sid or sid in (".", "..") or not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
-                self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd), user_input=True)
+                is_sub = session.subagent_meta(d) is not None
+                self.controllers[sid] = Controller(
+                    d,
+                    Path(session.info(d).get("cwd") or self.cwd),
+                    user_input=not is_sub,
+                    subagents_host=self.subagents,
+                )
             return self.controllers[sid]
 
     def listed_sessions(self, include: Callable[[dict[str, Any]], bool] | None = None) -> list[dict[str, Any]]:
@@ -457,7 +464,11 @@ class Hub:
                 "branch": (s.get("worktree") or {}).get("branch") or "",
                 "calls": s.get("turns", 0), "busy": bool(c and (c.busy or c.elsewhere)),
                 "question_count": sum(len(q["questions"]) for q in c.questions.snapshot()) if c else 0,
-                "pinned": bool(s.get("pinned")), "archived": bool(s.get("archived"))}
+                "pinned": bool(s.get("pinned")), "archived": bool(s.get("archived")),
+                "subagent": s.get("subagent"),
+                "subagent_counts": self.subagents.counts(s["id"]),
+                "last_turn": c.last_turn_preview() if c else s.get("last_turn"),
+                "doing": c.doing if c and c.busy else None}
 
     def flag(self, sid: str, name: str, on: bool) -> None:
         """Pin a session to the top of its project, or archive it out of the list (search still finds it). Kept in
@@ -904,7 +915,8 @@ class Hub:
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
-            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]), user_input=True)
+            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]), user_input=True,
+                                                  subagents_host=self.subagents)
             return self.controllers[d.name]
 
 
@@ -1199,6 +1211,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json(preview)
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "context":
             self.json(hub.controller(parts[2]).context())
+        elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "subagents":
+            hub.controller(parts[2])  # validate session id exists
+            self.json(hub.subagents.tree(parts[2]))
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "export":
             c = hub.controller(parts[2])
             md = query.get("format") == "md"
@@ -1520,6 +1535,20 @@ class Handler(BaseHTTPRequestHandler):
                 session.set_title(c.dir, " ".join(str(data.get("title") or "").split())[:200])
                 c.emit({"type": "title", "title": c.state().get("title") or ""})   # the other tabs
                 return {"state": c.state()}
+        if len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3:] == ["subagents", "stop"]:
+            c = hub.controller(parts[2])
+            target_id = str(data.get("id") or "").strip()
+            include_descendants = data.get("include_descendants", True) is not False
+            try:
+                if target_id:
+                    return hub.subagents.stop(c.dir, target_id, include_descendants=include_descendants,
+                                              allow_self=True)
+                stopped: list[str] = []
+                for cid in session.subagent_ids(c.dir):
+                    stopped.extend(hub.subagents.stop(c.dir, cid, include_descendants=include_descendants)["stopped"])
+                return {"stopped": stopped, "id": c.dir.name}
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
         raise ApiError(404, "Not found.")
 
 

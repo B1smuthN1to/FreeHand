@@ -779,7 +779,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
+           subagent: dict[str, Any] | None = None) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -800,13 +801,197 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     if not project:
         config.update(workdir=str(cwd), project_instructions=False)
     (d / "config.json").write_text(json.dumps(config, indent=1) + "\n", encoding="utf-8")
-    info = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
-            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive}
+    info: dict[str, Any] = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
+                            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive}
     if worktree and project:
         info.update(project=str(worktree["project"]), worktree={k: str(worktree.get(k) or "")
                                                                  for k in ("branch", "base")})
+    if subagent:
+        info["subagent"] = dict(subagent)
     (d / "session.json").write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
     return d
+
+
+def subagent_meta(d: Path) -> dict[str, Any] | None:
+    """Lineage metadata for a subagent session, or None for a root conversation."""
+    meta = _header(d).get("subagent")
+    return meta if isinstance(meta, dict) and meta.get("parent_id") else None
+
+
+_subagents_lock = threading.Lock()
+
+
+def subagent_ids(d: Path) -> list[str]:
+    """Direct child subagent IDs spawned by session *d*, in creation order."""
+    try:
+        raw = json.loads(osutil.read_text(d / ".state" / "subagents.json"))
+    except (FileNotFoundError, ValueError, OSError):
+        return []
+    items = raw if isinstance(raw, list) else raw.get("children") if isinstance(raw, dict) else []
+    if not isinstance(items, list):
+        return []
+    return [str(cid) for cid in items if isinstance(cid, str) and cid and "/" not in cid]
+
+
+def record_subagent(parent_dir: Path, child_id: str) -> None:
+    """Persist *child_id* under *parent_dir*'s direct subagents list atomically."""
+    if not child_id or "/" in child_id:
+        return
+    path = parent_dir / ".state" / "subagents.json"
+    with _subagents_lock:
+        current = subagent_ids(parent_dir)
+        if child_id in current:
+            return
+        current.append(child_id)
+        _atomic_write_json(path, current)
+
+
+def ancestors(d: Path, *, max_depth: int = 32) -> list[dict[str, str]]:
+    """Return ancestor chain from root down to immediate parent as [{"id", "title"}]."""
+    chain: list[dict[str, str]] = []
+    seen = {d.name}
+    cur = d
+    for _ in range(max_depth):
+        meta = subagent_meta(cur)
+        if not meta:
+            break
+        pid = str(meta.get("parent_id") or "")
+        if not pid or "/" in pid or pid in seen:
+            break
+        seen.add(pid)
+        pdir = sessions_dir() / pid
+        header = _header(pdir)
+        if not header:
+            break
+        title = str(header.get("title") or "") or first_user_text(pdir) or pid
+        chain.append({"id": pid, "title": title})
+        cur = pdir
+    chain.reverse()
+    return chain
+
+
+PREVIEW_TAIL_BYTES = 64 * 1024
+
+
+def clean_preview(text: str, limit: int = 220) -> str:
+    """Collapse whitespace and light Markdown syntax into a readable single-line preview."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"```[\w+-]*\s*", " ", text)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"^\s*#+\s*", "", cleaned, flags=re.M)
+    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return clip_title(cleaned, limit)
+
+
+def _journal_tail(d: Path, max_bytes: int = PREVIEW_TAIL_BYTES) -> list[dict[str, Any]]:
+    path = d / "log" / "journal.jsonl"
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            start = max(0, size - max_bytes)
+            stream.seek(start)
+            raw = stream.read(max_bytes)
+    except OSError:
+        return []
+    lines = raw.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]  # Drop the partial first record cut by the tail offset.
+    events: list[dict[str, Any]] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            events.append(ev)
+    return events
+
+
+def _tool_preview_label(ev: dict[str, Any]) -> str:
+    tool = str(ev.get("tool") or "")
+    raw_args = ev.get("args")
+    args = {}
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                args = parsed
+        except ValueError:
+            pass
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    if tool == "bash":
+        desc = clean_preview(str(args.get("description") or ""), 120)
+        if desc:
+            return desc
+        cmd = str(args.get("command") or "").strip().splitlines()
+        return clean_preview(cmd[0] if cmd else "bash", 120)
+    if tool == "spawn_subagent":
+        title = clean_preview(str(args.get("title") or args.get("task") or ""), 120)
+        return f"Spawned subagent: {title}" if title else "Spawned subagent"
+    if tool == "wait_subagent":
+        return f"Waiting on subagent {args.get('id') or ''}".strip()
+    if tool == "stop_subagent":
+        return f"Stopped subagent {args.get('id') or ''}".strip()
+    if tool == "list_subagents":
+        return "Checked subagents"
+    return tool or "tool call"
+
+
+def last_turn_preview(d: Path, *, max_chars: int = 220) -> dict[str, Any] | None:
+    """Compact summary of the session's latest meaningful turn activity, read from the journal tail."""
+    events = _journal_tail(d)
+    latest_assistant: dict[str, Any] | None = None
+    latest_error: dict[str, Any] | None = None
+    latest_tool: dict[str, Any] | None = None
+    latest_user: dict[str, Any] | None = None
+    status = ""
+    for ev in reversed(events):
+        kind = ev.get("kind")
+        ts = ev.get("ts")
+        if kind == "turn_end" and not status:
+            status = str(ev.get("status") or "")
+            summary = clean_preview(str(ev.get("summary") or ""), max_chars)
+            if status in ("error", "stopped_usage_limit", "stopped_refusal", "context_full") and summary:
+                latest_error = {"role": "error", "text": summary, "at": ts, "status": status}
+        elif kind == "interrupt" and latest_assistant is None and latest_error is None:
+            status = status or "interrupted"
+            latest_error = {"role": "interrupted", "text": "Stopped", "at": ts, "status": "interrupted"}
+        elif kind == "assistant" and latest_assistant is None:
+            text = clean_preview(str(ev.get("text") or ""), max_chars)
+            if text:
+                latest_assistant = {"role": "assistant", "text": text, "at": ts, "status": status or "replied"}
+                break
+        elif kind == "tool_call" and latest_tool is None:
+            label = _tool_preview_label(ev)
+            if label:
+                latest_tool = {"role": "tool", "text": label, "at": ts, "tool": str(ev.get("tool") or ""),
+                               "status": status or "running"}
+        elif kind == "user" and not ev.get("context_only") and latest_user is None:
+            raw = str(ev.get("text") or "").rsplit("</context>", 1)[-1]
+            text = clean_preview(raw, max_chars)
+            if text:
+                latest_user = {"role": "user", "text": text, "at": ts, "status": status or "running"}
+    # Prefer a completed assistant reply, then an error/stop, then the most recent tool or user prompt.
+    for candidate in (latest_assistant, latest_error, latest_tool, latest_user):
+        if candidate is not None:
+            return candidate
+    try:
+        marker = json.loads(osutil.read_text(d / ".state" / "workbench.json"))
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    if isinstance(marker, dict):
+        summary = clean_preview(str(marker.get("summary") or ""), max_chars)
+        if summary:
+            return {"role": "assistant", "text": summary, "at": marker.get("time"),
+                    "status": str(marker.get("outcome") or "")}
+    return None
 
 
 def project_path(info: dict[str, Any]) -> str | None:
@@ -845,6 +1030,8 @@ def _details(d: Path, data: dict[str, Any]) -> dict[str, Any]:
         data["asked"], data["has_messages"] = 0.0, False
     data["asked"] = data["asked"] or data["updated"]
     data["title"] = data.get("title") or first_user_text(d)
+    data["last_turn"] = last_turn_preview(d)
+    data["subagent_ids"] = subagent_ids(d)
     data["path"] = d
     data["meta"] = meta
     return data
@@ -919,7 +1106,8 @@ class _SidebarEntry:
 
     def read(self, d: Path) -> dict[str, Any]:
         files = (_stamp(d / ".state" / "meta.json"), _stamp(d / "messages.json"),
-                 None if self.header.get("title") else _stamp(d / "transcript.json"))
+                 None if self.header.get("title") else _stamp(d / "transcript.json"),
+                 _stamp(d / "log" / "journal.jsonl"), _stamp(d / ".state" / "subagents.json"))
         if files != self.files:
             summary = _details(d, self.header.copy())
             summary.pop("meta")       # the sidebar needs the turn count, not the full run metadata

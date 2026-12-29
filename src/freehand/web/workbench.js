@@ -988,23 +988,38 @@
         title.textContent = s.title || tr("(no title)", "（无标题）");
         // where, with what, and how far it has got: one quiet line
         const project = s.project === "No project" ? tr("Conversation", "对话") : s.project;
+        const lineage = s.subagent
+          ? (s.parent_title ? tr(`Subagent of ${s.parent_title}`, `${s.parent_title} 的子代理`)
+            : tr(`Subagent · L${s.depth || 1}`, `子代理 · L${s.depth || 1}`))
+          : project;
+        const childCounts = s.subagent_counts;
+        const childLabel = childCounts?.total
+          ? (childCounts.running
+            ? tr(`${childCounts.running}/${childCounts.total} subagents running`,
+              `${childCounts.running}/${childCounts.total} 个子代理运行中`)
+            : tr(`${childCounts.total} subagent${childCounts.total === 1 ? "" : "s"}`,
+              `${childCounts.total} 个子代理`))
+          : "";
         const progress = s.busy ? [s.steps ? tr(`${s.steps} steps`, `${s.steps} 步`) : "",
           s.commands ? tr(`${s.commands} commands`, `${s.commands} 条命令`) : ""] : [];
-        sub.textContent = [project, s.branch, modelLabel(s.model), ...progress].filter(Boolean).join(" · ");
+        sub.textContent = [lineage, s.branch, modelLabel(s.model), childLabel, ...progress].filter(Boolean).join(" · ");
         if (s.busy) {
           // what the conversation's own live line says: its latest step's description, kept while the model
           // thinks between steps; a command only when its step has none, as the conversation shows it
           const d = s.doing, raw = d?.kind === "command" && !d.label;
+          const liveText = d?.label || s.last_turn?.text || doingText(d);
           now.className = "act-now" + (raw ? " cmd" : "");
           now.replaceChildren(...(raw ? [icon("prompt"), el("code", "", d.text)]
-            : [el("span", "shimmer", d?.label || doingText(d))]));
-          now.title = raw ? d.text : d?.label || "";
+            : [el("span", "shimmer", liveText)]));
+          now.title = raw ? d.text : liveText || "";
           card.dataset.since = String(s.since || s.updated);
           side.replaceChildren(el("span", "act-clock", clock(Number(card.dataset.since))));
         } else {
+          const preview = s.summary || s.last_turn?.text || "";
           now.className = "act-now" + (failed(s) ? " bad" : "");
-          now.title = s.summary || "";
-          now.textContent = failed(s) && s.summary ? `${statusText(s)}: ${s.summary}` : statusText(s);
+          now.title = preview;
+          now.textContent = failed(s) && preview ? `${statusText(s)}: ${preview}`
+            : (preview || statusText(s));
           side.replaceChildren(el("span", "act-ago", ago(s.updated)));
         }
       };
@@ -1060,6 +1075,7 @@
         tab.dataset.filter = key;
         tab.append(el("span", "count"));
         tab.addEventListener("click", () => {
+          first = false;
           if (filter === key) return;
           filter = key;
           for (const card of cards.values()) card.remove();
