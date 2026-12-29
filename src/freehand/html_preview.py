@@ -1,9 +1,12 @@
 """Read-only web documents on a separate loopback origin, never on the authenticated application origin."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 from pathlib import Path
 import secrets
+import socket
 import threading
 from urllib.parse import quote, unquote, urlsplit
 
@@ -19,18 +22,184 @@ TYPES = {".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8"
 ASSET_MAX = 30_000_000
 
 
+def normalize_host(raw: str) -> str:
+    value = raw.strip()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    if not value or any(ch.isspace() or ch in "/\\@?#" for ch in value):
+        raise ValueError(f"Invalid host {raw!r}.")
+    try:
+        ip = ipaddress.ip_address(value)
+    except ValueError:
+        if ":" in value:
+            raise ValueError(f"Invalid host {raw!r} (omit the port).") from None
+        return value.rstrip(".").lower()
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return str(ip.ipv4_mapped)
+    return str(ip)
+
+
+def format_host(host: str) -> str:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return f"[{ip}]" if isinstance(ip, ipaddress.IPv6Address) else str(ip)
+
+
+def is_wildcard_host(host: str) -> bool:
+    return host in ("0.0.0.0", "::")
+
+
+def is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def local_socket_host(conn: socket.socket) -> str | None:
+    try:
+        addr = conn.getsockname()[0]
+        ip = ipaddress.ip_address(addr)
+    except (OSError, ValueError, IndexError):
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return str(ip.ipv4_mapped)
+    return str(ip)
+
+
+def parse_host_header(header: str) -> tuple[str, int] | None:
+    value = header.strip()
+    if not value or any(ch.isspace() or ch in "/\\@?#" for ch in value):
+        return None
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            return None
+        raw_host, rest = value[1:end], value[end + 1:]
+        if not rest:
+            port = 80
+        elif rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit():
+            port = int(rest[1:])
+        else:
+            return None
+        try:
+            ip = ipaddress.ip_address(raw_host)
+        except ValueError:
+            return None
+        if not isinstance(ip, ipaddress.IPv6Address):
+            return None
+        host = str(ip.ipv4_mapped) if ip.ipv4_mapped is not None else str(ip)
+    elif ":" in value:
+        raw_host, raw_port = value.rsplit(":", 1)
+        if not raw_host or ":" in raw_host or not (raw_port.isascii() and raw_port.isdigit()):
+            return None
+        port = int(raw_port)
+        try:
+            host = normalize_host(raw_host)
+        except ValueError:
+            return None
+    else:
+        port = 80
+        try:
+            host = normalize_host(value)
+        except ValueError:
+            return None
+    if not 1 <= port <= 65535:
+        return None
+    return host, port
+
+
+def allowed_host(header: str, port: int, bind_host: str, allow_hosts: frozenset[str] = frozenset(),
+                 conn: socket.socket | None = None) -> str | None:
+    parsed = parse_host_header(header)
+    if parsed is None or parsed[1] != port:
+        return None
+    req_host = parsed[0]
+    allowed = set(allow_hosts)
+    if is_wildcard_host(bind_host):
+        allowed.update(("localhost", "127.0.0.1"))
+        if bind_host == "::":
+            allowed.add("::1")
+        # Wildcard binds accept the literal IP the packet arrived on, never an arbitrary DNS name.
+        if conn is not None and (local := local_socket_host(conn)) is not None:
+            allowed.add(local)
+    else:
+        allowed.add(bind_host)
+        if is_loopback_host(bind_host):
+            allowed.add("localhost")
+    return format_host(req_host) if req_host in allowed else None
+
+
+def preferred_lan_ip(bind_host: str) -> str:
+    if not is_wildcard_host(bind_host):
+        return bind_host
+    targets = ((socket.AF_INET, "10.255.255.255"),)
+    if bind_host == "::":
+        targets = ((socket.AF_INET, "10.255.255.255"), (socket.AF_INET6, "2001:db8::1"))
+    for family, target in targets:
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.connect((target, 1))
+                ip = ipaddress.ip_address(sock.getsockname()[0])
+                if not ip.is_unspecified:
+                    return str(ip.ipv4_mapped) if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else str(ip)
+        except (OSError, ValueError):
+            continue
+    return "::1" if bind_host == "::" else "127.0.0.1"
+
+
+class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+    def __init__(self, server_address: tuple[str, int], handler: type[BaseHTTPRequestHandler],
+                 *, dual_stack: bool = False) -> None:
+        self._dual_stack = dual_stack
+        super().__init__(server_address, handler)
+
+    def server_bind(self) -> None:
+        if self._dual_stack:
+            try:
+                self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            except OSError:
+                pass
+        super().server_bind()
+
+
+def make_http_server(host: str, port: int, handler: type[BaseHTTPRequestHandler]) -> ThreadingHTTPServer:
+    normalized = normalize_host(host)
+    try:
+        ip = ipaddress.ip_address(normalized)
+    except ValueError:
+        try:
+            family = socket.getaddrinfo(normalized, port, type=socket.SOCK_STREAM)[0][0]
+        except OSError:
+            family = socket.AF_INET
+        if family == socket.AF_INET6:
+            return _IPv6ThreadingHTTPServer((normalized, port), handler)
+        return ThreadingHTTPServer((normalized, port), handler)
+    if isinstance(ip, ipaddress.IPv6Address):
+        return _IPv6ThreadingHTTPServer((normalized, port), handler, dual_stack=(normalized == "::"))
+    return ThreadingHTTPServer((normalized, port), handler)
+
+
 class HTMLPreviews:
-    def __init__(self) -> None:
+    def __init__(self, host: str = "127.0.0.1", allow_hosts: Iterable[str] = ()) -> None:
+        self.host = normalize_host(host)
+        self.allow_hosts = frozenset(normalize_host(raw) for raw in allow_hosts)
         self.lock = threading.Lock()
         self.roots: dict[str, Path] = {}
         self.httpd: ThreadingHTTPServer | None = None
 
-    def url(self, path: Path) -> str:
+    def url(self, path: Path, *, request_host: str | None = None) -> str:
         # Only the authenticated file endpoints mint a grant, after resolving the session's allowed roots.
         with self.lock:
             if self.httpd is None:
                 handler = type("DocumentHandler", (PreviewHandler,), {"previews": self})
-                self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+                self.httpd = make_http_server(self.host, 0, handler)
                 self.httpd.daemon_threads = True
                 threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": .1}, daemon=True).start()
             root = path.parent
@@ -40,7 +209,12 @@ class HTMLPreviews:
                 if len(self.roots) >= 128:
                     self.roots.pop(next(iter(self.roots)))
                 self.roots[grant] = root
-            return f"http://127.0.0.1:{self.httpd.server_port}/{grant}/{quote(path.name, safe='')}"
+            port = self.httpd.server_port
+        if request_host and not (is_loopback_host(self.host) and request_host == "localhost"):
+            public_host = request_host
+        else:
+            public_host = format_host(preferred_lan_ip(self.host))
+        return f"http://{public_host}:{port}/{grant}/{quote(path.name, safe='')}"
 
     def close(self) -> None:
         with self.lock:
@@ -57,7 +231,8 @@ class PreviewHandler(BaseHTTPRequestHandler):
     def log_message(self, *args: object) -> None:
         pass
 
-    def respond(self, status: int, body: bytes, kind: str = "text/plain; charset=utf-8", grant: str = "") -> None:
+    def respond(self, status: int, body: bytes, kind: str = "text/plain; charset=utf-8",
+                grant: str = "", origin_host: str = "") -> None:
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
@@ -66,7 +241,7 @@ class PreviewHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         # The opaque sandbox can read its own static assets, including ES modules, but carries no app authority.
         self.send_header("Access-Control-Allow-Origin", "*")
-        source = f"http://127.0.0.1:{self.server.server_port}/{grant}/" if grant else "'none'"
+        source = f"http://{origin_host}:{self.server.server_port}/{grant}/" if grant and origin_host else "'none'"
         self.send_header("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; "
                          f"script-src 'unsafe-inline' {source}; style-src 'unsafe-inline' {source}; "
                          f"img-src data: blob: {source}; font-src data: {source}; media-src {source}; "
@@ -75,7 +250,9 @@ class PreviewHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
-        if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+        matched_host = allowed_host(self.headers.get("Host", ""), self.server.server_port,
+                                    self.previews.host, self.previews.allow_hosts, self.connection)
+        if matched_host is None:
             self.respond(403, b"Not a local preview address.")
             return
         try:
@@ -101,6 +278,6 @@ class PreviewHandler(BaseHTTPRequestHandler):
             if len(body) > ASSET_MAX:
                 self.respond(413, b"This preview asset is too large.")
                 return
-            self.respond(200, body, TYPES[path.suffix.lower()], grant)
+            self.respond(200, body, TYPES[path.suffix.lower()], grant, matched_host)
         except (OSError, ValueError, RuntimeError):
             self.respond(404, b"Preview file not found.")

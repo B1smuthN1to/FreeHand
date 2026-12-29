@@ -35,13 +35,15 @@ import urllib.parse
 import zlib
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from freehand import (__version__, attachments, connections, export, mcp, modelicons, prompts, session,
                       session_search, snapshots, subagents, ui, usercommands, workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
-from freehand.html_preview import HTML_FILES, HTMLPreviews
+from freehand.html_preview import (HTML_FILES, HTMLPreviews, allowed_host, format_host, make_http_server,
+                                   normalize_host, preferred_lan_ip)
 from freehand.runtime import auth, osutil, providers
 from freehand.runtime.agent import Resume, plan_signs
 
@@ -311,8 +313,10 @@ def _interactive(s: dict[str, Any]) -> bool:
 class Hub:
     """What one server process holds: the token, the folder it was started in, and the sessions it has open."""
 
-    def __init__(self, cwd: Path) -> None:
+    def __init__(self, cwd: Path, *, bind_host: str = "127.0.0.1", allow_hosts: Iterable[str] = ()) -> None:
         self.cwd = cwd.resolve()
+        self.bind_host = normalize_host(bind_host)
+        self.allow_hosts = frozenset(normalize_host(raw) for raw in allow_hosts)
         self.token = secrets.token_urlsafe(24)
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
@@ -325,7 +329,7 @@ class Hub:
         self.active = time.time()                    # the last request: a background server ends once idle
         self.subagents = subagents.SubagentHost(self.controller, self.controllers, web=True)
         self.workbench = workbench.Workbench(self)
-        self.html_previews = HTMLPreviews()
+        self.html_previews = HTMLPreviews(host=self.bind_host, allow_hosts=self.allow_hosts)
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
 
     def issue_ticket(self, scope: str, held: str = "") -> str:
@@ -960,19 +964,29 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # ---- who is asking -------------------------------------------------------------------------------------------- #
+    def _matched_host(self) -> str | None:
+        return allowed_host(self.headers.get("Host", ""), self.server.server_address[1],
+                            self.hub.bind_host, self.hub.allow_hosts, self.connection)
+
     def own_origin(self) -> set[str]:
+        matched = self._matched_host()
+        if matched is None:
+            return set()
         port = self.server.server_address[1]
-        return {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        origins = {f"http://{matched}:{port}"}
+        if port == 80:
+            origins.add(f"http://{matched}")
+        return origins
 
     def own_host(self) -> bool:
         """The Host header must be this server's own, before any static file is served too (DNS rebinding)."""
-        return f"http://{self.headers.get('Host', '')}" in self.own_origin()
+        return self._matched_host() is not None
 
     def allowed(self, changing: bool, query: dict[str, str] | None = None, path: str = "") -> bool:
         if not self.own_host():
             return False
         origin = self.headers.get("Origin")
-        if origin is not None and origin not in self.own_origin():
+        if origin is not None and origin.lower() not in self.own_origin():
             return False
         if changing and (self.headers.get("Content-Type") or "").split(";")[0].strip() != "application/json":
             return False                              # a plain form posted from another page cannot be JSON
@@ -1027,7 +1041,8 @@ class Handler(BaseHTTPRequestHandler):
         self.hub.active = time.time()
         url = urllib.parse.urlsplit(self.path)
         query = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
-        if not self.own_host():
+        matched_host = self._matched_host()
+        if matched_host is None:
             self.reply(403, b"Not this server's host.\n", "text/plain; charset=utf-8")
             return
         if url.path.startswith("/api/model-icons/") and url.path.endswith(".svg"):
@@ -1052,11 +1067,14 @@ class Handler(BaseHTTPRequestHandler):
                 data, kind = STATIC[url.path]
             if url.path == "/":
                 data = themed(data)
+            frame_sources = ["'self'", "blob:", "http://localhost:*", "http://127.0.0.1:*"]
+            if matched_host not in ("localhost", "127.0.0.1"):
+                frame_sources.append(f"http://{matched_host}:*")
             self.reply(200, data, kind, {
                 "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob: "
                                            # site icons of web links in replies (md.js `webIcon`)
                                            "https://www.google.com https://*.gstatic.com; "
-                                           "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; "
+                                           f"frame-src {' '.join(frame_sources)}; "
                                            "frame-ancestors 'none'"})
             return
         if not self.allowed(changing=False, query=query, path=url.path):
@@ -1203,7 +1221,7 @@ class Handler(BaseHTTPRequestHandler):
             elif parts[3] == "file-preview":
                 info = file_preview(path)
                 if info["kind"] == "html":
-                    info["preview_url"] = hub.html_previews.url(path)
+                    info["preview_url"] = hub.html_previews.url(path, request_host=self._matched_host())
                 self.json(info)
             else:
                 try:
@@ -1483,7 +1501,8 @@ class Handler(BaseHTTPRequestHandler):
                     run_file_command(path, "reveal")
                     return {"ok": True}
                 path = linked_file(c, data.get("path", ""))
-                url = hub.html_previews.url(path) if action == "browser" and path.suffix.lower() in HTML_FILES else ""
+                url = (hub.html_previews.url(path, request_host=self._matched_host())
+                       if action == "browser" and path.suffix.lower() in HTML_FILES else "")
                 linked_file_action(path, action, browser_url=url, editor=str(data.get("editor", "code")))
                 return {"ok": True}
             if action == "resume":
@@ -1593,11 +1612,13 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "Not found.")
 
 
-def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
-    hub = Hub(cwd)
+def make_server(cwd: Path, port: int = 0, host: str = "127.0.0.1",
+                allow_hosts: Iterable[str] = ()) -> tuple[ThreadingHTTPServer, Hub]:
+    bind_host = normalize_host(host)
+    hub = Hub(cwd, bind_host=bind_host, allow_hosts=allow_hosts)
     session.sync_catalog_later()
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    httpd = make_http_server(bind_host, port, handler)
     httpd.daemon_threads = True
     close = httpd.server_close
     hub.search_index.warm()
@@ -1617,4 +1638,5 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
 
 
 def address(httpd: ThreadingHTTPServer, hub: Hub) -> str:
-    return f"http://127.0.0.1:{httpd.server_address[1]}/?token={hub.token}"
+    host = preferred_lan_ip(hub.bind_host)
+    return f"http://{format_host(host)}:{httpd.server_address[1]}/?token={hub.token}"

@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-function browser() {
+function browser(cryptoObj = { randomUUID: () => "test-window" }) {
   const requests = [], reports = [], timers = new Map(), intervals = [], events = new Map();
   let count = 0;
   class Storage {
@@ -18,7 +18,7 @@ function browser() {
   const localStorage = new Storage();
   const context = vm.createContext({
     Storage, localStorage, console, Blob, AbortController,
-    crypto: { randomUUID: () => "test-window" },
+    crypto: cryptoObj,
     CustomEvent: class { constructor(type, data) { this.type = type; this.detail = data.detail; } },
     setTimeout(fn, ms) { const id = ++count; timers.set(id, { fn, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
@@ -158,6 +158,19 @@ const cases = {
     b.ok();
     await tick();
     assert.equal(b.error(), "");
+  },
+  async crypto_fallback() {
+    const b = browser({
+      getRandomValues(arr) {
+        for (let i = 0; i < arr.length; i++) arr[i] = i;
+        return arr;
+      },
+    });
+    b.put("freehand.drafts", { chat: "lan" });
+    const done = b.flush();
+    assert.match(b.requests[0].body.client, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    b.ok();
+    assert.equal(await done, true);
   },
 };
 cases[process.argv[2]]().then(() => console.log("ok"))

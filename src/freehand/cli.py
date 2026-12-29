@@ -1049,7 +1049,10 @@ def cmd_acp(args: argparse.Namespace) -> int:
 
 def cmd_web(args: argparse.Namespace) -> int:
     """The interface in a browser window (or, with --json, for the desktop app that starts this)."""
-    from freehand import daemon, server
+    from freehand import daemon, html_preview, server
+    if (args.daemon or args.background) and (args.host != "127.0.0.1" or args.allow_host):
+        print("--host and --allow-host cannot be used with --background or --daemon.", file=sys.stderr)
+        return 1
     if args.daemon:
         return daemon.serve(Path.cwd())
     if args.background:
@@ -1060,16 +1063,24 @@ def cmd_web(args: argparse.Namespace) -> int:
             return 1
         return 0
     try:
-        httpd, hub = server.make_server(Path.cwd(), args.port)
+        httpd, hub = server.make_server(Path.cwd(), args.port, host=args.host, allow_hosts=args.allow_host)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except OSError as exc:
-        print(f"Could not listen on 127.0.0.1:{args.port} ({exc}).", file=sys.stderr)
+        print(f"Could not listen on {html_preview.format_host(args.host)}:{args.port} ({exc}).", file=sys.stderr)
         return 1
     url = server.address(httpd, hub)
     if args.json:                                    # one line for the program that started us
         print(json.dumps({"url": url, "version": __version__}), flush=True)
     else:
-        print(f"Freehand {__version__} is at {url}\n"
-              "It answers this machine only, and only someone with this address. Ctrl-C stops it.", flush=True)
+        if html_preview.is_loopback_host(hub.bind_host):
+            scope = "It answers this machine only, and only someone with this address. Ctrl-C stops it."
+        else:
+            bound = f"{html_preview.format_host(hub.bind_host)}:{httpd.server_address[1]}"
+            scope = (f"Warning: listening on {bound} over unencrypted HTTP. Anyone on the network with this address "
+                     "can run commands as you. Ctrl-C stops it.")
+        print(f"Freehand {__version__} is at {url}\n{scope}", flush=True)
         if not args.no_open:
             import webbrowser
             webbrowser.open(url)
@@ -1496,8 +1507,12 @@ def main(argv: list[str] | None = None) -> int:
     for x in (t, c):
         x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
     sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
-    p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
-    p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
+    p = sub.add_parser("web", help="the interface in a browser window")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="address to listen on (default: 127.0.0.1; use a LAN IP or 0.0.0.0 for local network access)")
+    p.add_argument("--allow-host", action="append", default=[], metavar="HOST",
+                   help="extra hostname or IP accepted in Host/Origin headers (repeatable, e.g. my-mac.local)")
+    p.add_argument("--port", type=int, default=0, help="port to listen on (default: any free one)")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
     p.add_argument("--background", action="store_true",
                    help="for the desktop app: use the server running in the background, or start one that outlives "

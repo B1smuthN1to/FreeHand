@@ -482,6 +482,99 @@ def test_two_servers_keep_their_tokens_separate(tmp_path):
         second.close()
 
 
+def test_lan_host_binding_enforces_allowed_hosts_and_matching_origin(tmp_path):
+    from freehand import html_preview
+
+    class _FakeConn:
+        def __init__(self, addr):
+            self._addr = addr
+
+        def getsockname(self):
+            return (self._addr, 8080)
+
+    assert html_preview.allowed_host("192.168.1.20:8080", 8080, "0.0.0.0", conn=_FakeConn("192.168.1.20")) \
+        == "192.168.1.20"
+    assert html_preview.allowed_host("evil.example:8080", 8080, "0.0.0.0", conn=_FakeConn("192.168.1.20")) is None
+    assert html_preview.allowed_host("192.168.1.20:8080", 8080, "0.0.0.0", conn=_FakeConn("::ffff:192.168.1.20")) \
+        == "192.168.1.20"
+    assert html_preview.allowed_host("[::1]:8080", 8080, "::1") == "[::1]"
+    assert html_preview.allowed_host("127.0.0.1:8080", 8080, "192.168.1.20") is None
+    assert html_preview.allowed_host("localhost:8080", 8080, "192.168.1.20") is None
+    assert html_preview.allowed_host("192.168.1.20:8080", 8080, "192.168.1.20") == "192.168.1.20"
+    assert html_preview.allowed_host("127.0.0.1", 80, "127.0.0.1") == "127.0.0.1"
+    for bad in ("", "evil.example:0", "evil.example:99999", "[127.0.0.1]:8080", "a b:8080", "a@b:8080", "::1:8080"):
+        assert html_preview.parse_host_header(bad) is None
+    for bad in ("", "http://dev.local", "dev.local:8080", "dev.local/path", "a b"):
+        with pytest.raises(ValueError):
+            html_preview.normalize_host(bad)
+
+    httpd, hub = server.make_server(tmp_path, 0, host="0.0.0.0", allow_hosts=("DevBox.Local",))
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    port = httpd.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        def get(path, host=None, origin=None, token=True):
+            headers = {}
+            if host is not None:
+                headers["Host"] = host
+            if origin is not None:
+                headers["Origin"] = origin
+            if token:
+                headers["Authorization"] = f"Bearer {hub.token}"
+            req = urllib.request.Request(base + path, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    return resp.status, resp.headers, resp.read()
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.headers, exc.read()
+
+        status, headers, _ = get("/", host=f"devbox.local:{port}", token=False)
+        assert status == 200
+        assert f"http://devbox.local:{port}".replace(f":{port}", ":*") in headers["Content-Security-Policy"]
+        assert get("/api/state", host=f"DevBox.Local:{port}", origin=f"http://devbox.local:{port}")[0] == 200
+        assert get("/api/state", host=f"127.0.0.1:{port}", origin=f"http://127.0.0.1:{port}")[0] == 200
+        assert get("/api/state", host=f"devbox.local:{port}", origin=f"http://127.0.0.1:{port}")[0] == 403
+        assert get("/api/state", host=f"127.0.0.1:{port}", origin=f"http://localhost:{port}")[0] == 403
+        assert get("/api/state", host=f"127.0.0.1:{port + 1}")[0] == 403
+        for path in ("/", "/app.js", "/api/model-icons/anthropic.svg", "/api/state"):
+            assert get(path, host=f"evil.example:{port}")[0] == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(5)
+
+
+def test_web_command_warns_for_lan_bind_and_rejects_daemon_host_flags(tmp_path):
+    import subprocess
+    import sys
+
+    refused = subprocess.run(
+        [sys.executable, "-m", "freehand", "web", "--background", "--host", "0.0.0.0"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert refused.returncode != 0 and "--host" in refused.stderr
+
+    invalid = subprocess.run(
+        [sys.executable, "-m", "freehand", "web", "--host", "dev.local:8080", "--no-open"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    assert invalid.returncode != 0 and "Invalid host" in invalid.stderr
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "freehand", "web", "--host", "0.0.0.0", "--allow-host", "devbox.local", "--no-open"],
+        cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        line1 = proc.stdout.readline()
+        line2 = proc.stdout.readline()
+        assert "http://" in line1 and "?token=" in line1
+        assert "0.0.0.0:" in line2 and "unencrypted HTTP" in line2
+    finally:
+        proc.terminate()
+        proc.wait(20)
+
+
 def test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt(tmp_path):
     import os
     import signal

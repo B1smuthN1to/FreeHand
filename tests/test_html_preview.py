@@ -142,3 +142,52 @@ def test_preview_service_starts_lazily_and_closes_with_app(client, document):
     assert httpd is not None
     client.httpd.server_close()
     assert service.httpd is None and not service.roots and httpd.socket.fileno() == -1
+
+
+def test_preview_binds_to_lan_host_and_scopes_host_and_csp(tmp_path):
+    import json
+    import threading
+    from freehand import session
+
+    folder = tmp_path / 'site'
+    folder.mkdir()
+    (folder / 'index.html').write_text('<!doctype html><h1>LAN</h1>')
+    session.set_trust(tmp_path, True)
+    httpd, hub = server.make_server(tmp_path, 0, host='0.0.0.0', allow_hosts=('devbox.local',))
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+    thread.start()
+    app_port = httpd.server_address[1]
+    base = f'http://127.0.0.1:{app_port}'
+    try:
+        status, _, body = fetch(
+            base + '/api/sessions',
+            data=b'{}',
+            method='POST',
+            headers={
+                'Authorization': f'Bearer {hub.token}',
+                'Content-Type': 'application/json',
+                'Host': f'devbox.local:{app_port}',
+            },
+        )
+        assert status == 200
+        sid = json.loads(body)['id']
+        status, _, body = fetch(
+            f'{base}/api/sessions/{sid}/file-preview?path=site/index.html',
+            headers={'Authorization': f'Bearer {hub.token}', 'Host': f'devbox.local:{app_port}'},
+        )
+        assert status == 200
+        url = json.loads(body)['preview_url']
+        parsed = urlsplit(url)
+        assert parsed.hostname == 'devbox.local'
+        assert hub.html_previews.httpd.server_address[0] == '0.0.0.0'
+        preview_base = f'http://127.0.0.1:{parsed.port}{parsed.path}'
+        status, headers, body = fetch(preview_base, headers={'Host': f'devbox.local:{parsed.port}'})
+        assert status == 200 and body == b'<!doctype html><h1>LAN</h1>'
+        grant = parsed.path.split('/')[1]
+        assert f'http://devbox.local:{parsed.port}/{grant}/' in headers['Content-Security-Policy']
+        assert fetch(preview_base, headers={'Host': f'foreign.example:{parsed.port}'})[0] == 403
+        assert fetch(preview_base, headers={'Host': f'devbox.local:{parsed.port + 1}'})[0] == 403
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(5)
