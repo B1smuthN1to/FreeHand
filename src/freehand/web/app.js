@@ -405,6 +405,13 @@ async function copy(text, said = "copied", button = null) {
 
 const tokens = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(n >= 1e5 ? 0 : 1)}K`
   : String(n || 0);
+const formatUsd = (n, approx = false) => {
+  if (n == null || Number.isNaN(n)) return "";
+  if (n > 0 && n < 0.01) return "<$0.01";
+  return `${approx ? "≈" : ""}$${Number(n).toLocaleString(undefined, {
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
+  })}`;
+};
 const short = (path) => path === null ? "No project" : view.overview && path.startsWith(view.overview.home)
   ? "~" + path.slice(view.overview.home.length) : path;
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -525,6 +532,7 @@ function popMenu(anchor, rows, cls = "", point = null) {
   const pop = el("div", `pop ${cls}`.trim());
   for (const row of rows) {
     if (row === "-") { pop.append(el("hr")); continue; }
+    if (row instanceof Node) { pop.append(row); continue; }
     if (typeof row === "string") { pop.append(el("div", "sub", row)); continue; }
     // a fifth value makes the row one of a choice: every menu marks the chosen one the same way, a tick at its end
     const [label, action, cls, shortcut, chosen] = row;
@@ -2190,6 +2198,9 @@ function showEvent(ev) {
       closeBlocks();
       add(el("div", "note", "Compacting context…"));
       break;
+    case "usage":
+      if (!view.replaying && ev.state) setState(ev.state);
+      break;
     case "compaction":
       closeBlocks();
       endGroup();
@@ -3319,6 +3330,7 @@ function setState(state) {
   setWorking(busy);
   $("composer").classList.toggle("busy", busy);
   drawProjectName();
+  drawContextMeter();
   drawModel();
   $("more").disabled = !state;
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
@@ -3507,6 +3519,150 @@ async function drawService(name, fresh = false) {
     serviceLimits.at = Date.now();
     paintService();
   } catch { /* the name stays; a ring that cannot be read is not drawn */ } finally { serviceLimits.asking = false; }
+}
+
+function contextMetrics(st) {
+  const u = st?.usage || {};
+  const ctxTokens = st?.context_tokens || 0, ctxWindow = st?.context_window || 0;
+  const share = st?.context_share != null ? st.context_share
+    : (ctxWindow && ctxTokens ? Math.min(1, ctxTokens / ctxWindow) : 0);
+  const pct = ctxWindow ? Math.round(share * 100) : null;
+  const level = share >= 0.9 ? "high" : share >= 0.75 ? "warn" : "";
+  const inp = u.input_tokens || 0, cached = u.cached_tokens || 0, written = u.cache_write_tokens || 0;
+  const out = u.output_tokens || 0, plain = Math.max(inp - cached - written, 0);
+  const approx = Boolean(u.cost_approx), costKnown = u.cost_known !== false;
+  const totalCost = u.cost_usd != null ? formatUsd(u.cost_usd, approx) : (st?.cost || "");
+  const cacheCost = u.cache_cost_usd != null ? formatUsd(u.cache_cost_usd, approx) : "";
+  const readCost = u.cache_read_cost_usd != null ? formatUsd(u.cache_read_cost_usd, approx) : "";
+  const writeCost = u.cache_write_cost_usd != null ? formatUsd(u.cache_write_cost_usd, approx) : "";
+  const inputCost = u.input_cost_usd != null ? formatUsd(u.input_cost_usd, approx) : "";
+  const outputCost = u.output_cost_usd != null ? formatUsd(u.output_cost_usd, approx) : "";
+  const keepalives = u.cache_keepalives || 0;
+  const keepaliveCost = keepalives > 0 && costKnown ? formatUsd(u.cache_keepalive_cost_usd || 0, approx) : "";
+  const cachePct = inp > 0 && cached > 0 ? Math.round(100 * cached / inp) : null;
+  return {
+    u, ctxTokens, ctxWindow, share, pct, level, inp, cached, written, out, plain, approx, costKnown,
+    totalCost, cacheCost, readCost, writeCost, inputCost, outputCost, keepalives, keepaliveCost, cachePct,
+  };
+}
+
+function buildContextSummary(st) {
+  const m = contextMetrics(st);
+  const box = el("div", "ctx-summary");
+  const head = el("div", "ctx-head");
+  const ctxVal = m.ctxWindow ? `${tokens(m.ctxTokens)} / ${tokens(m.ctxWindow)} (${m.pct}%)`
+    : `${tokens(m.ctxTokens)} tokens`;
+  head.append(el("span", "ctx-label", "Context"), el("span", "ctx-value", ctxVal));
+  box.append(head);
+  if (m.ctxWindow) {
+    const bar = el("div", "ctx-bar"), fill = el("span", `ctx-bar-fill ${m.level}`.trim());
+    fill.style.width = `${Math.min(100, m.share * 100).toFixed(1)}%`;
+    bar.append(fill);
+    box.append(bar);
+  }
+  const rows = el("div", "ctx-rows");
+  const row = (label, value, cls = "", meta = "") => {
+    const r = el("div", `ctx-row ${cls}`.trim());
+    const left = el("span", "ctx-k", label);
+    if (meta) left.append(el("span", "ctx-meta", meta));
+    r.append(left, el("span", "ctx-v", value));
+    rows.append(r);
+  };
+  if (m.inp > 0 || m.totalCost) {
+    if (m.totalCost) row("Total cost", m.totalCost, "primary");
+    if (m.cacheCost) {
+      row("Caching cost", m.cacheCost, "primary", m.cachePct != null ? `${m.cachePct}% cached` : "");
+      if (m.cached > 0 || (m.u.cache_read_cost_usd || 0) > 0) {
+        row("Cache reads", `${tokens(m.cached)} · ${m.readCost}`, "detail");
+      }
+      if (m.written > 0 || (m.u.cache_write_cost_usd || 0) > 0) {
+        row("Cache writes", `${tokens(m.written)} · ${m.writeCost}`, "detail");
+      }
+      if (m.keepalives > 0) {
+        const kaLabel = m.keepalives === 1 ? "1 refresh" : `${m.keepalives} refreshes`;
+        row("Keep-alive", `${kaLabel} · ${m.keepaliveCost}`, "detail");
+      }
+    } else if (m.cached > 0) {
+      row("Cached input", `${tokens(m.cached)} (${m.cachePct}%)`);
+      if (m.written > 0) row("Cache writes", tokens(m.written), "detail");
+    }
+    if (m.plain > 0 || (m.u.input_cost_usd || 0) > 0) {
+      row("Uncached input", m.inputCost ? `${tokens(m.plain)} · ${m.inputCost}` : tokens(m.plain));
+    }
+    if (m.out > 0 || (m.u.output_cost_usd || 0) > 0) {
+      row("Output", m.outputCost ? `${tokens(m.out)} · ${m.outputCost}` : tokens(m.out));
+    }
+    box.append(rows);
+    if (!m.costKnown && m.inp > 0) box.append(el("div", "ctx-note", "Pricing unavailable for this model"));
+    else if (m.approx && m.totalCost) box.append(el("div", "ctx-note", "Estimated at API prices"));
+  } else {
+    box.append(el("div", "ctx-note", "No usage in this conversation yet"));
+  }
+  return box;
+}
+
+function drawContextMeter() {
+  const chip = $("context-meter");
+  if (!chip) return;
+  const st = view.state;
+  if (!view.session || !st) {
+    chip.hidden = true;
+    chip.dataset.drawn = "";
+    return;
+  }
+  chip.hidden = false;
+  const m = contextMetrics(st);
+  const sig = JSON.stringify([m.ctxTokens, m.ctxWindow, m.pct, m.level, m.cacheCost, m.cachePct, m.totalCost,
+    m.readCost, m.writeCost, m.costKnown, m.approx]);
+  if (chip.dataset.drawn !== sig) {
+    chip.dataset.drawn = sig;
+    const ring = el("span", `context-ring ${m.level}`.trim());
+    ring.style.setProperty("--used", String(m.pct ?? 0));
+    ring.setAttribute("aria-hidden", "true");
+    const ctxSpan = el("span", "ctx-tokens");
+    if (m.ctxWindow) ctxSpan.append(tokens(m.ctxTokens), el("span", "ctx-window", ` / ${tokens(m.ctxWindow)}`));
+    else if (m.ctxTokens > 0) ctxSpan.textContent = `${tokens(m.ctxTokens)} tok`;
+    else ctxSpan.textContent = "Context";
+    const parts = [ring, ctxSpan];
+    if (m.cacheCost) {
+      const sep = el("span", "ctx-sep ctx-sep-cache", "·");
+      sep.setAttribute("aria-hidden", "true");
+      parts.push(sep, el("span", "ctx-cache", `cache ${m.cacheCost}`));
+    } else if (!m.totalCost && m.cachePct != null) {
+      const sep = el("span", "ctx-sep ctx-sep-cache", "·");
+      sep.setAttribute("aria-hidden", "true");
+      parts.push(sep, el("span", "ctx-cache", `${m.cachePct}% cached`));
+    }
+    if (m.totalCost) {
+      const sep = el("span", "ctx-sep ctx-sep-total", "·");
+      sep.setAttribute("aria-hidden", "true");
+      parts.push(sep, el("span", "ctx-total", m.totalCost));
+    }
+    chip.replaceChildren(...parts);
+    const tip = [
+      m.ctxWindow ? `Context: ${tokens(m.ctxTokens)} / ${tokens(m.ctxWindow)} tokens (${m.pct}%)`
+        : `Context: ${tokens(m.ctxTokens)} tokens`,
+      m.cacheCost ? `Caching cost: ${m.cacheCost}`
+        + (m.cachePct != null ? ` (${m.cachePct}% cached)` : "")
+        : (m.cachePct != null ? `${m.cachePct}% cached` : ""),
+      m.totalCost ? `Total cost: ${m.totalCost}` : "",
+      "Context and pricing",
+    ].filter(Boolean).join("\n");
+    chip.title = tip;
+    chip.setAttribute("aria-label", tip.replace(/\n/g, ", "));
+  }
+  const openSummary = document.querySelector(".pop.context-menu .ctx-summary");
+  if (openSummary) openSummary.replaceWith(buildContextSummary(st));
+}
+
+function openContextMenu() {
+  if (!view.session || !view.state) return;
+  popMenu($("context-meter"), [
+    buildContextSummary(view.state),
+    "-",
+    ["Look inside the model's context", () => showContext()],
+    ["Usage & spending…", () => openSettings("usage")],
+  ], "context-menu");
 }
 
 function drawModel() {
@@ -7603,16 +7759,13 @@ for (const node of [log, $("drawer-body")]) node.addEventListener("click", (even
   }
   restoreReading(reading);
 });
+$("context-meter").addEventListener("click", () => openContextMenu());
 $("more").addEventListener("click", () => {
   if (!view.session || !view.state) return;
   const st = view.state;
-  const used = st.context_window ? `${tokens(st.context_tokens)} of ${tokens(st.context_window)} tokens in context`
-    : "";
   popMenu($("more"), sessionMenu(view.session, st.title, st, $("more"), [
-    ...(used || st.cost ? [[used, st.cost].filter(Boolean).join(" · ")] : []),
     ["Undo those changes", () => undo()],
     ["Go back to an earlier message", () => pickRewind()],
-    ["Look inside the model's context", () => showContext()],
     ["Copy the last reply", () => copyLast()],
     "-",
     ["Copy working directory", () => copy(view.state.cwd, "working directory copied")],

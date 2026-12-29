@@ -95,7 +95,7 @@ def test_mark_unread_survives_sidebar_refresh_until_reviewed_or_opened(client, c
 def test_menu_triggers_toggle_with_real_pointer_and_keyboard_events(client, chrome_page):
     sid = wb.create(client)
     start(chrome_page, client, sid)
-    for selector in ["#more", ".workspace-menu", "#model"]:
+    for selector in ["#more", ".workspace-menu", "#context-meter", "#model"]:
         for _ in range(2):
             click_control(chrome_page, selector)
             chrome_page.wait_for("Boolean(document.querySelector('.pop'))")
@@ -112,10 +112,17 @@ def test_menu_triggers_toggle_with_real_pointer_and_keyboard_events(client, chro
     assert chrome_page.eval("[...document.querySelectorAll('.pop button')].map(b => b.textContent)") == [
         "Rename", "Pin to the top", "Mark as unread", "Archive", "More actions…", "Delete"]
     menu_item(chrome_page, "More actions…")
-    assert {"Undo those changes", "Go back to an earlier message", "Look inside the model's context",
-            "Copy the last reply", "Copy working directory", "Export as Markdown", "Export as a web page"} <= set(
-        chrome_page.eval("[...document.querySelectorAll('.pop button')].map(b => b.textContent)"))
+    more_items = set(chrome_page.eval("[...document.querySelectorAll('.pop button')].map(b => b.textContent)"))
+    assert {"Undo those changes", "Go back to an earlier message", "Copy the last reply",
+            "Copy working directory", "Export as Markdown", "Export as a web page"} <= more_items
+    assert "Look inside the model's context" not in more_items
     click_control(chrome_page, "#more")
+    assert chrome_page.eval("!document.querySelector('.pop')")
+    click_control(chrome_page, "#context-meter")
+    chrome_page.wait_for("Boolean(document.querySelector('.pop.context-menu'))")
+    assert chrome_page.eval("[...document.querySelectorAll('.pop.context-menu button')].map(b => b.textContent)") == [
+        "Look inside the model's context", "Usage & spending…"]
+    click_control(chrome_page, "#context-meter")
     assert chrome_page.eval("!document.querySelector('.pop')")
     workspace_menu(chrome_page)
     click_control(chrome_page, "#input")
@@ -137,7 +144,7 @@ def test_menu_focus_is_quiet_for_pointer_and_visible_for_keyboard(client, chrome
         chrome_page.eval(f"applyTheme({json.dumps(theme)})")
         click_control(chrome_page, "#input")
         chrome_page.call("Input.insertText", {"text": "draft"})
-        for selector in ["#more", ".workspace-menu"]:
+        for selector in ["#more", ".workspace-menu", "#context-meter"]:
             click_control(chrome_page, selector)
             chrome_page.wait_for("document.activeElement.matches('.pop')")
             assert focus_style()["outline"] == "none"
@@ -584,3 +591,29 @@ def test_long_names_give_way_and_leave_what_is_beside_them_whole(client, chrome_
     }})()""")
     assert not chrome_page.exceptions
 
+
+def test_context_meter_in_composer_bar_shows_context_cache_cost_and_total_price(client, chrome_page):
+    sid = wb.create(client)
+    controller = client.hub.controller(sid)
+    controller.agent.cfg.update(model="gpt-6.1-sol", context_window=400_000)
+    controller.agent.account({"usage": {
+        "input_tokens": 100_000, "output_tokens": 2_000,
+        "input_tokens_details": {"cached_tokens": 80_000, "cache_write_tokens": 15_000},
+    }})
+    start(chrome_page, client, sid)
+    chrome_page.set_viewport(1280, 800)
+    chrome_page.wait_for("!$('context-meter').hidden")
+    glance = chrome_page.eval("$('context-meter').textContent")
+    assert "100K / 400K" in glance
+    assert "cache $0.05" in glance
+    assert "$0.08" in glance
+    click_control(chrome_page, "#context-meter")
+    chrome_page.wait_for("Boolean(document.querySelector('.pop.context-menu'))")
+    summary = chrome_page.eval("document.querySelector('.pop.context-menu .ctx-summary').textContent")
+    assert "100K / 400K (25%)" in summary
+    assert "Total cost" in summary and "$0.08" in summary
+    assert "Caching cost" in summary and "$0.05" in summary and "80% cached" in summary
+    assert "Cache reads" in summary and "Cache writes" in summary
+    menu_item(chrome_page, "Look inside the model's context")
+    chrome_page.wait_for("!$('drawer').hidden && $('drawer-title').textContent === \"The model's context\"")
+    assert not chrome_page.exceptions

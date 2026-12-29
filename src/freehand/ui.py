@@ -196,6 +196,53 @@ def cost_text(agent: Agent, long: bool = True) -> str:
     return f"${m['cost_usd']:.2f}"
 
 
+def usage_state(agent: Agent) -> dict[str, Any]:
+    """Token and cost breakdown for interfaces showing context, caching cost, and total price."""
+    m = agent.meta
+    inp = int(m.get("input_tokens") or 0)
+    cached = int(m.get("cached_tokens") or 0)
+    written = int(m.get("cache_write_tokens") or 0)
+    out = int(m.get("output_tokens") or 0)
+    reasoning = int(m.get("reasoning_tokens") or 0)
+    cost_known = bool(m.get("cost_known", True))
+    cost_usd: float | None = round(float(m.get("cost_usd") or 0.0), 6) if cost_known and inp else None
+    input_cost = read_cost = write_cost = output_cost = cache_cost = None
+    if cost_known and inp:
+        if m.get("cost_breakdown_known") is True:
+            input_cost = round(float(m.get("input_cost_usd") or 0.0), 6)
+            read_cost = round(float(m.get("cache_read_cost_usd") or 0.0), 6)
+            write_cost = round(float(m.get("cache_write_cost_usd") or 0.0), 6)
+            output_cost = round(float(m.get("output_cost_usd") or 0.0), 6)
+            cache_cost = round(read_cost + write_cost, 6)
+        elif m.get("cost_breakdown_known") is not False:
+            # Older session saved before per-bucket costs were tracked: estimate from current model rates.
+            rate = agent._rates(int(m.get("last_context_tokens") or 0))
+            if rate:
+                plain = max(inp - cached - written, 0)
+                input_cost = round(plain * float(rate.get("input", 0)), 6)
+                read_cost = round(cached * float(rate.get("cached_input", 0)), 6)
+                write_cost = round(written * float(rate.get("cache_write", rate.get("input", 0))), 6)
+                output_cost = round(out * float(rate.get("output", 0)), 6)
+                cache_cost = round(read_cost + write_cost, 6)
+    return {
+        "input_tokens": inp,
+        "cached_tokens": cached,
+        "cache_write_tokens": written,
+        "output_tokens": out,
+        "reasoning_tokens": reasoning,
+        "cost_known": cost_known,
+        "cost_approx": m.get("auth") == "chatgpt",
+        "cost_usd": cost_usd,
+        "cache_cost_usd": cache_cost,
+        "cache_read_cost_usd": read_cost,
+        "cache_write_cost_usd": write_cost,
+        "input_cost_usd": input_cost,
+        "output_cost_usd": output_cost,
+        "cache_keepalives": int(m.get("cache_keepalives") or 0),
+        "cache_keepalive_cost_usd": round(float(m.get("cache_keepalive_cost_usd") or 0.0), 6),
+    }
+
+
 def status_text(agent: Agent) -> str:
     m, cfg = agent.meta, agent.cfg
     cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""

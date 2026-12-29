@@ -562,6 +562,12 @@
     "Nothing to commit": "没有可提交的内容", "now": "刚刚", "Git actions": "Git 操作",
     "Close (Esc)": "关闭（Esc）", "Show": "显示", "Sort by": "排序",
     "View options and actions": "显示选项与操作", "Folder actions": "文件夹操作", "Filter this folder": "筛选当前文件夹",
+    "Context and pricing": "上下文与费用", "Total cost": "总费用", "Caching cost": "缓存费用",
+    "Cache reads": "缓存读取", "Cache writes": "缓存写入", "Keep-alive": "缓存保活",
+    "Cached input": "缓存输入", "Uncached input": "未缓存输入", "Output": "输出",
+    "Usage & spending…": "用量与花费…", "Estimated at API prices": "按 API 价格估算",
+    "Pricing unavailable for this model": "该模型暂无价格数据",
+    "No usage in this conversation yet": "此会话尚无用量",
   });
   patterns.push(
     [/^(\d+)% left$/, "剩余 $1%"], [/^Resets in (.+)$/, "$1 后重置"], [/^(\d+)h limit$/, "$1 小时限额"],
@@ -589,6 +595,8 @@
     [/^(.+), given to the model at the start of every conversation$/, "$1，在每个会话开始时交给模型"],
     [/^Not written yet\. Write (.+) and the model reads it at the start of every conversation\.$/,
       "尚未创建。写好 $1 后，模型会在每个会话开始时读取。"],
+    [/^cache (.+)$/, "缓存 $1"],
+    [/^(\d+)% cached$/, "缓存命中 $1%"],
   );
   const originals = new WeakMap();
   let language = "en", scheduled = false;

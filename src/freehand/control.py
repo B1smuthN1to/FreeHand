@@ -466,6 +466,7 @@ class Controller:
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
                 "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
+                "usage": ui.usage_state(self.agent),
                 "model_calls": m.get("model_calls", 0),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
@@ -626,6 +627,8 @@ class Controller:
                 status, output = questions.receipt(output)
                 ok = bool(status)
             self.emit({**event, "output": clip(output), "ok": ok, "status": status})
+        elif kind == "usage":
+            self.emit({"type": "usage", "state": self.state()})
         elif kind in ("compaction_start", "turn_resume"):
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
