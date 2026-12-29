@@ -538,7 +538,9 @@ class Controller:
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
-                "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
+                "context_tokens": m.get("last_context_tokens") or 0,
+                "context_cached_tokens": m.get("last_cached_tokens") or 0,
+                "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
                 "model_calls": m.get("model_calls", 0),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
@@ -555,8 +557,10 @@ class Controller:
         own = subagents.SubagentHost._usage_of(self.agent.meta, self.agent.cfg)
         own["cost_usd"] = round(own["cost_usd"], 6)
         empty_sub = {
-            "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
-            "context_tokens": 0, "context_window": None, "cost_usd": 0.0,
+            "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0,
+            "output_tokens": 0, "reasoning_tokens": 0,
+            "context_tokens": 0, "context_cached_tokens": 0, "context_cache_write_tokens": 0,
+            "context_window": None, "cost_usd": 0.0,
             "cost_known": True, "any_priced": False, "plan": False, "model_calls": 0,
             "count": 0, "running": 0,
         }

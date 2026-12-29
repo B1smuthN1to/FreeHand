@@ -768,7 +768,8 @@ class Agent:
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
             "cost_usd": 0.0,
-            "last_context_tokens": 0, "model_latency_s": 0.0, "throttle_waits": 0, "throttle_wait_s": 0.0,
+            "last_context_tokens": 0, "last_cached_tokens": 0, "last_cache_write_tokens": 0,
+            "model_latency_s": 0.0, "throttle_waits": 0, "throttle_wait_s": 0.0,
             "tool_calls": 0, "bash_calls": 0, "patches": 0, "images": 0,
             "restarts": 0, "crashes": 0, "transcript_edits": 0, "config_reloads": 0, "prompt_reloads": 0,
             "src_hash": "", "transcript_sha": "", "version": VERSION, "cost_known": True,
@@ -1528,6 +1529,11 @@ class Agent:
         m["model_calls"] += 1
         context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
         m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
+        m["last_cached_tokens"] = min(cached, m["last_context_tokens"]) if m["last_context_tokens"] > 0 else 0
+        m["last_cache_write_tokens"] = (
+            min(written, max(m["last_context_tokens"] - m["last_cached_tokens"], 0))
+            if m["last_context_tokens"] > 0 else 0
+        )
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
@@ -1572,6 +1578,8 @@ class Agent:
             return False
         original, original_cfg = self.items, self.cfg
         last_context, context_est = self.meta["last_context_tokens"], self.context_est
+        last_cached = self.meta.get("last_cached_tokens", 0)
+        last_cache_write = self.meta.get("last_cache_write_tokens", 0)
         original_sha = self.transcript_sha
         reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
         self.observe("compaction_start", tokens_before=before, reason=reason)
@@ -1608,6 +1616,8 @@ class Agent:
                 resp = self.call_model()
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
+                self.meta["last_cached_tokens"] = last_cached
+                self.meta["last_cache_write_tokens"] = last_cache_write
                 _, calls, reply = self.provider.digest(resp, False)
                 if (resp.get("status") != "completed" or calls or not reply.strip()
                         or resp.get("refusal") or resp.get("stop_reason") == "refusal"
@@ -1628,6 +1638,8 @@ class Agent:
             self._compacting = False
             self._summary_request = None
             self.meta["last_context_tokens"], self.context_est = last_context, context_est
+            self.meta["last_cached_tokens"] = last_cached
+            self.meta["last_cache_write_tokens"] = last_cache_write
             self.save_meta()
         self._check_cancel()
         # A recovery can replace content or remove fields in place. Keep the rollback history untouched.

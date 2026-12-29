@@ -358,21 +358,36 @@ def test_web_subagents_browser_navigation_and_previews(client, chrome_page):
         page.eval("document.querySelector('.sub-badge').click()")
         page.wait_for("document.querySelectorAll('.sub-side-tree .sub-node').length === 2", timeout=20)
 
-        # Main-interface context & cost meter shows context window, combined cost, and +2 sub badge.
-        page.wait_for("document.querySelector('#meter-wrap') && !document.querySelector('#meter-wrap').hidden",
+        # Seed cached context on root so the segmented bar + popover + drawer cache visualization can be asserted.
+        root_ctl = client.hub.controller(root_id)
+        root_ctl.agent.meta.update({
+            "last_context_tokens": 100_000, "last_cached_tokens": 75_000,
+            "input_tokens": 120_000, "cached_tokens": 90_000,
+        })
+        page.eval("openSession(view.session)")
+        page.wait_for("document.querySelector('#meter .meter-bar i.cached')?.style.getPropertyValue('--cached') === '37.50'",
                       timeout=20)
         meter_text = page.eval("document.querySelector('#meter').textContent")
-        assert "/ 200K" in meter_text
+        assert "100K / 200K (50%)" in meter_text
         assert "+2 sub" in meter_text
+        assert page.eval("document.querySelector('#meter .meter-bar i.fresh').style.getPropertyValue('--fresh')") == "12.50"
         card_text = page.eval("document.querySelector('#meter-card').textContent")
+        assert "Cached 75.0K (75%)" in card_text
+        assert "Uncached 25.0K" in card_text
+        assert "Free 100K" in card_text
         assert "Subagents (2)" in card_text
         assert "Combined total" in card_text
+        assert page.eval("document.querySelector('#meter-card .mc-bar i.cached').style.width") == "37.5%"
+        assert page.eval("document.querySelector('#meter-card .mc-bar i.fresh').style.width") == "12.5%"
 
-        # Clicking the main meter opens the Context & Usage drawer with scope toggle and clickable agent breakdown.
+        # Clicking the main meter opens the Context & Usage drawer with cache bar, scope toggle, and agent breakdown.
         page.eval("document.querySelector('#meter').click()")
         page.wait_for("view.drawer === 'context' && document.querySelectorAll('#drawer-body .ctx-agents tbody tr').length === 4",
                       timeout=20)
         ctx_text = page.eval("document.querySelector('#drawer-body').textContent")
+        assert "75.0K of 100K cached (75%)" in ctx_text
+        assert page.eval("document.querySelector('#drawer-body .ctx-cache-bar i.cached').style.width") == "37.5%"
+        assert page.eval("document.querySelector('#drawer-body .ctx-cache-bar i.fresh').style.width") == "12.5%"
         assert "Child Agent" in ctx_text and "Leaf Agent" in ctx_text and "Combined total" in ctx_text
         total_in = page.eval("[...document.querySelectorAll('#drawer-body .ctx-stat')]"
                              ".find(s => s.textContent.includes('Input tokens')).querySelector('b').textContent")
@@ -435,29 +450,34 @@ def test_subagent_usage_and_cost_rollup(client):
         child_id = tree["children"][0]["id"]
         leaf_id = tree["children"][0]["children"][0]["id"]
 
-        # Seed distinct token & cost numbers to verify exact recursive summation.
-        for sid, inp, out, cached, ctx, cost, known in [
-            (root_id, 1000, 200, 300, 1200, 0.10, True),
-            (child_id, 2000, 400, 500, 2400, 0.25, True),
-            (leaf_id, 3000, 600, 100, 3600, 0.40, True),
+        # Seed distinct token & cost numbers to verify exact recursive summation (including last_cached_tokens).
+        for sid, inp, out, cached, ctx, last_cached, cost, known in [
+            (root_id, 1000, 200, 300, 1200, 900, 0.10, True),
+            (child_id, 2000, 400, 500, 2400, 1800, 0.25, True),
+            (leaf_id, 3000, 600, 100, 3600, 600, 0.40, True),
         ]:
             ctl = client.hub.controller(sid)
             ctl.agent.meta.update({
                 "input_tokens": inp, "output_tokens": out, "cached_tokens": cached,
-                "last_context_tokens": ctx, "cost_usd": cost, "cost_known": known,
+                "last_context_tokens": ctx, "last_cached_tokens": last_cached,
+                "cost_usd": cost, "cost_known": known,
             })
 
         state = root_ctl.state()
+        assert state["context_cached_tokens"] == 900
         u = state["usage"]
         assert u["self"]["input_tokens"] == 1000
+        assert u["self"]["context_cached_tokens"] == 900
         assert u["self"]["cost_usd"] == pytest.approx(0.10)
         assert u["subagents"]["count"] == 2
         assert u["subagents"]["input_tokens"] == 5000
         assert u["subagents"]["output_tokens"] == 1000
         assert u["subagents"]["cached_tokens"] == 600
+        assert u["subagents"]["context_cached_tokens"] == 2400
         assert u["subagents"]["cost_usd"] == pytest.approx(0.65)
         assert u["total"]["input_tokens"] == 6000
         assert u["total"]["output_tokens"] == 1200
+        assert u["total"]["context_cached_tokens"] == 3300
         assert u["total"]["cost_usd"] == pytest.approx(0.75)
         assert u["total"]["cost_known"] is True
 

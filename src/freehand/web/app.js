@@ -2153,6 +2153,7 @@ function showEvent(ev) {
           ...view.state,
           usage: ev.usage,
           context_tokens: ev.usage.self?.context_tokens ?? view.state.context_tokens,
+          context_cached_tokens: ev.usage.self?.context_cached_tokens ?? view.state.context_cached_tokens,
           context_window: ev.usage.self?.context_window ?? view.state.context_window,
           model_calls: ev.usage.self?.model_calls ?? view.state.model_calls,
         };
@@ -3587,6 +3588,8 @@ const sessionUsage = (st) => {
     output_tokens: st.output_tokens || 0,
     reasoning_tokens: st.reasoning_tokens || 0,
     context_tokens: st.context_tokens || 0,
+    context_cached_tokens: st.context_cached_tokens || 0,
+    context_cache_write_tokens: 0,
     context_window: st.context_window || null,
     cost_usd: 0,
     cost_known: Boolean(st.cost),
@@ -3597,8 +3600,9 @@ const sessionUsage = (st) => {
   return {
     self: own,
     subagents: {
-      input_tokens: 0, cached_tokens: 0, output_tokens: 0, reasoning_tokens: 0,
-      context_tokens: 0, context_window: null, cost_usd: 0, cost_known: true,
+      input_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, output_tokens: 0, reasoning_tokens: 0,
+      context_tokens: 0, context_cached_tokens: 0, context_cache_write_tokens: 0,
+      context_window: null, cost_usd: 0, cost_known: true,
       any_priced: false, plan: false, model_calls: 0, count: 0, running: 0,
     },
     total: own,
@@ -3629,9 +3633,16 @@ function drawMeter() {
   const selfU = usage.self, subU = usage.subagents, totU = usage.total;
   const hasSubs = (subU.count || 0) > 0;
   const ctxUsed = selfU.context_tokens || st.context_tokens || 0;
+  const ctxCached = Math.min(selfU.context_cached_tokens ?? st.context_cached_tokens ?? 0, ctxUsed);
+  const ctxFresh = Math.max(ctxUsed - ctxCached, 0);
   const ctxWin = selfU.context_window || st.context_window || 0;
   const share = ctxWin && ctxUsed ? Math.min(1, ctxUsed / ctxWin) : null;
   const pct = share !== null ? Math.round(share * 100) : null;
+  const cachedOfCtxPct = ctxUsed > 0 ? Math.round(100 * ctxCached / ctxUsed) : 0;
+  const barTone = pct !== null && pct >= 85 ? " full" : pct !== null && pct >= 65 ? " high" : "";
+  const barDenom = ctxWin || ctxUsed;
+  const cachedBarPct = barDenom > 0 ? Math.min(100, (ctxCached / barDenom) * 100) : 0;
+  const freshBarPct = barDenom > 0 ? Math.min(100 - cachedBarPct, (ctxFresh / barDenom) * 100) : 0;
   const activeCost = (hasSubs && contextScope === "self") ? formatCost(selfU) : formatCost(totU) || st.cost || "";
   const hasAnyTokens = totU.input_tokens > 0 || totU.output_tokens > 0 || ctxUsed > 0;
 
@@ -3645,16 +3656,20 @@ function drawMeter() {
   btn.setAttribute("aria-expanded", String(view.drawer === "context"));
   btn.replaceChildren();
 
-  if (ctxWin) {
-    const bar = el("span", "meter-bar" + (pct !== null && pct >= 85 ? " full" : pct !== null && pct >= 65 ? " high" : ""));
-    const fill = el("i");
-    fill.style.setProperty("--pct", String(pct ?? 0));
-    bar.append(fill);
+  if (ctxWin || ctxUsed) {
+    const bar = el("span", "meter-bar" + barTone);
+    const segCached = el("i", "cached");
+    segCached.style.setProperty("--cached", cachedBarPct.toFixed(2));
+    const segFresh = el("i", "fresh");
+    segFresh.style.setProperty("--fresh", freshBarPct.toFixed(2));
+    bar.append(segCached, segFresh);
     btn.append(bar);
-    btn.append(el("span", "meter-ctx", pct !== null ? `${tokens(ctxUsed)} / ${tokens(ctxWin)} (${pct}%)`
-      : `0 / ${tokens(ctxWin)}`));
-  } else if (ctxUsed) {
-    btn.append(el("span", "meter-ctx", `${tokens(ctxUsed)} ctx`));
+    if (ctxWin) {
+      btn.append(el("span", "meter-ctx", pct !== null ? `${tokens(ctxUsed)} / ${tokens(ctxWin)} (${pct}%)`
+        : `0 / ${tokens(ctxWin)}`));
+    } else {
+      btn.append(el("span", "meter-ctx", `${tokens(ctxUsed)} ctx`));
+    }
   } else {
     btn.append(el("span", "meter-ctx", "Context"));
   }
@@ -3666,7 +3681,9 @@ function drawMeter() {
     const subTag = subU.running > 0 ? `+${subU.running}/${subU.count} sub` : `+${subU.count} sub`;
     btn.append(el("span", "meter-sub", subTag));
   }
-  btn.title = "Context and cost breakdown";
+  btn.title = ctxCached > 0
+    ? `Context (${cachedOfCtxPct}% cached) and cost breakdown`
+    : "Context and cost breakdown";
 
   // Build hover/focus breakdown card
   const row = (label, val) => {
@@ -3680,6 +3697,26 @@ function drawMeter() {
   } else if (ctxUsed) {
     cardItems.push(row("Context", `${tokens(ctxUsed)} tokens`));
   }
+  if (ctxWin || ctxUsed) {
+    const mcBar = el("span", "mc-bar" + barTone);
+    const mcCached = el("i", "cached");
+    mcCached.style.width = `${cachedBarPct.toFixed(2)}%`;
+    const mcFresh = el("i", "fresh");
+    mcFresh.style.width = `${freshBarPct.toFixed(2)}%`;
+    mcBar.append(mcCached, mcFresh);
+    cardItems.push(mcBar);
+    const legend = el("span", "mc-legend");
+    const addLegend = (cls, text) => {
+      const item = el("span");
+      item.append(el("i", `mc-swatch ${cls}`), text);
+      legend.append(item);
+    };
+    if (ctxCached > 0) addLegend("cached", `Cached ${tokens(ctxCached)} (${cachedOfCtxPct}%)`);
+    if (ctxFresh > 0 || !ctxCached) addLegend(`fresh${barTone}`, `Uncached ${tokens(ctxFresh)}`);
+    if (ctxWin > ctxUsed) addLegend("free", `Free ${tokens(ctxWin - ctxUsed)}`);
+    cardItems.push(legend);
+  }
+  cardItems.push(el("span", "mc-rule"));
   const selfCost = formatCost(selfU, { showZero: selfU.any_priced }) || st.cost || "—";
   const selfTok = `${tokens(selfU.input_tokens)} in · ${tokens(selfU.output_tokens)} out`;
   cardItems.push(row("This session", `${selfTok}${selfCost !== "—" ? ` · ${selfCost}` : ""}`));
@@ -3691,9 +3728,12 @@ function drawMeter() {
     const totCost = formatCost(totU, { showZero: totU.any_priced }) || "—";
     const totTok = `${tokens(totU.input_tokens)} in · ${tokens(totU.output_tokens)} out`;
     cardItems.push(row("Combined total", `${totTok}${totCost !== "—" ? ` · ${totCost}` : ""}`));
-  } else if (selfU.cached_tokens > 0 && selfU.input_tokens > 0) {
-    const cachePct = Math.round(100 * selfU.cached_tokens / selfU.input_tokens);
-    cardItems.push(row("Cached input", `${tokens(selfU.cached_tokens)} (${cachePct}%)`));
+  }
+  const cacheScope = hasSubs ? totU : selfU;
+  if (cacheScope.input_tokens > 0 && cacheScope.cached_tokens > 0) {
+    const cacheRate = Math.round(100 * cacheScope.cached_tokens / cacheScope.input_tokens);
+    cardItems.push(row(hasSubs ? "Total cached input" : "Session cached input",
+      `${tokens(cacheScope.cached_tokens)} (${cacheRate}%)`));
   }
   cardItems.push(el("span", "mc-foot", "Click to inspect transcript & usage breakdown"));
   card.replaceChildren(...cardItems);
@@ -6994,7 +7034,15 @@ const showContext = guard(async ({ silent = false } = {}) => {
       return box;
     };
     const usedCtx = data.tokens || selfU.context_tokens || 0;
-    const ctxPct = data.window && usedCtx ? `${Math.round(100 * Math.min(1, usedCtx / data.window))}% of window` : "";
+    const cachedCtx = Math.min(selfU.context_cached_tokens || 0, usedCtx);
+    const freshCtx = Math.max(usedCtx - cachedCtx, 0);
+    const ctxShare = data.window && usedCtx ? Math.min(1, usedCtx / data.window) : null;
+    const ctxPctNum = ctxShare !== null ? Math.round(ctxShare * 100) : null;
+    const cachedCtxPct = usedCtx > 0 ? Math.round(100 * cachedCtx / usedCtx) : 0;
+    const ctxPct = [
+      ctxPctNum !== null ? `${ctxPctNum}% of window` : "",
+      cachedCtx > 0 ? `${cachedCtxPct}% cached` : "",
+    ].filter(Boolean).join(" · ");
     const ctxVal = data.window ? `${tokens(usedCtx)} / ${tokens(data.window)}` : tokens(usedCtx);
     const costVal = formatCost(active, { showZero: active.any_priced })
       || (active.cost_known === false ? "Unpriced" : "$0.00");
@@ -7011,6 +7059,35 @@ const showContext = guard(async ({ silent = false } = {}) => {
         active.reasoning_tokens ? `${tokens(active.reasoning_tokens)} reasoning` : ""),
     );
     usageBox.append(stats);
+
+    if (data.window || usedCtx > 0) {
+      const denom = data.window || usedCtx;
+      const tone = ctxPctNum !== null && ctxPctNum >= 85 ? " full" : ctxPctNum !== null && ctxPctNum >= 65 ? " high" : "";
+      const cPct = denom > 0 ? Math.min(100, (cachedCtx / denom) * 100) : 0;
+      const fPct = denom > 0 ? Math.min(100 - cPct, (freshCtx / denom) * 100) : 0;
+      const meter = el("div", "ctx-cache-meter");
+      const head = el("div", "ctx-cache-head");
+      head.append(el("b", "", "Context cache"),
+        el("span", "", cachedCtx > 0 ? `${tokens(cachedCtx)} of ${tokens(usedCtx)} cached (${cachedCtxPct}%)`
+          : usedCtx > 0 ? "0 cached on last call" : "No context yet"));
+      const bar = el("div", "ctx-cache-bar" + tone);
+      const segC = el("i", "cached");
+      segC.style.width = `${cPct.toFixed(2)}%`;
+      const segF = el("i", "fresh");
+      segF.style.width = `${fPct.toFixed(2)}%`;
+      bar.append(segC, segF);
+      const legend = el("div", "ctx-cache-legend");
+      const addItem = (cls, text) => {
+        const s = el("span");
+        s.append(el("i", cls), text);
+        legend.append(s);
+      };
+      addItem("cached", `Cached ${tokens(cachedCtx)}`);
+      addItem(`fresh${tone}`, `Uncached ${tokens(freshCtx)}`);
+      if (data.window > usedCtx) addItem("free", `Free ${tokens(data.window - usedCtx)}`);
+      meter.append(head, bar, legend);
+      usageBox.append(meter);
+    }
 
     if (hasSubs) {
       usageBox.append(el("div", "ctx-section-title", "Usage by agent"));
@@ -7046,9 +7123,12 @@ const showContext = guard(async ({ silent = false } = {}) => {
           nameTd.append(btn);
           if (entry.model) nameTd.append(el("div", "ctx-agent-model", modelLabel(entry.model)));
         }
+        const entryCachedPct = entry.context_tokens > 0 && entry.context_cached_tokens > 0
+          ? ` (${Math.round(100 * Math.min(entry.context_cached_tokens, entry.context_tokens) / entry.context_tokens)}% cached)`
+          : "";
         const ctxStr = isTotal ? "—"
-          : entry.context_window ? `${tokens(entry.context_tokens || 0)} / ${tokens(entry.context_window)}`
-          : tokens(entry.context_tokens || 0);
+          : (entry.context_window ? `${tokens(entry.context_tokens || 0)} / ${tokens(entry.context_window)}`
+            : tokens(entry.context_tokens || 0)) + entryCachedPct;
         const tokStr = `${tokens(entry.input_tokens || 0)} / ${tokens(entry.output_tokens || 0)}`;
         const cStr = formatCost(entry, { showZero: entry.any_priced ?? (entry.cost_known !== false && entry.input_tokens > 0) })
           || (entry.cost_known === false ? "—" : "$0.00");

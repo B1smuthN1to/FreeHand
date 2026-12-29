@@ -436,9 +436,15 @@ class SubagentHost:
     def _usage_of(meta: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
         input_tokens = int(meta.get("input_tokens") or 0)
         cached_tokens = int(meta.get("cached_tokens") or 0)
+        cache_write_tokens = int(meta.get("cache_write_tokens") or 0)
         output_tokens = int(meta.get("output_tokens") or 0)
         reasoning_tokens = int(meta.get("reasoning_tokens") or 0)
         context_tokens = int(meta.get("last_context_tokens") or 0)
+        context_cached_tokens = min(int(meta.get("last_cached_tokens") or 0), context_tokens)
+        context_cache_write_tokens = min(
+            int(meta.get("last_cache_write_tokens") or 0),
+            max(context_tokens - context_cached_tokens, 0),
+        )
         context_window = cfg.get("context_window")
         cost_known = bool(meta.get("cost_known", True))
         cost_usd = float(meta.get("cost_usd") or 0.0) if cost_known else 0.0
@@ -446,9 +452,12 @@ class SubagentHost:
         return {
             "input_tokens": input_tokens,
             "cached_tokens": cached_tokens,
+            "cache_write_tokens": cache_write_tokens,
             "output_tokens": output_tokens,
             "reasoning_tokens": reasoning_tokens,
             "context_tokens": context_tokens,
+            "context_cached_tokens": context_cached_tokens,
+            "context_cache_write_tokens": context_cache_write_tokens,
             "context_window": context_window,
             "cost_usd": cost_usd,
             "cost_known": cost_known,
@@ -463,9 +472,12 @@ class SubagentHost:
             return {
                 "input_tokens": 0,
                 "cached_tokens": 0,
+                "cache_write_tokens": 0,
                 "output_tokens": 0,
                 "reasoning_tokens": 0,
                 "context_tokens": 0,
+                "context_cached_tokens": 0,
+                "context_cache_write_tokens": 0,
                 "context_window": None,
                 "cost_usd": 0.0,
                 "cost_known": True,
@@ -512,9 +524,12 @@ class SubagentHost:
                     sub["running"] += 1
                 sub["input_tokens"] += cu["input_tokens"]
                 sub["cached_tokens"] += cu["cached_tokens"]
+                sub["cache_write_tokens"] += cu["cache_write_tokens"]
                 sub["output_tokens"] += cu["output_tokens"]
                 sub["reasoning_tokens"] += cu["reasoning_tokens"]
                 sub["context_tokens"] += cu["context_tokens"]
+                sub["context_cached_tokens"] += cu["context_cached_tokens"]
+                sub["context_cache_write_tokens"] += cu["context_cache_write_tokens"]
                 sub["model_calls"] += cu["model_calls"]
                 if cu["cost_known"]:
                     sub["cost_usd"] += cu["cost_usd"]
@@ -536,9 +551,12 @@ class SubagentHost:
                         "turns": int(cmeta.get("turn") or 0),
                         "input_tokens": cu["input_tokens"],
                         "cached_tokens": cu["cached_tokens"],
+                        "cache_write_tokens": cu["cache_write_tokens"],
                         "output_tokens": cu["output_tokens"],
                         "reasoning_tokens": cu["reasoning_tokens"],
                         "context_tokens": cu["context_tokens"],
+                        "context_cached_tokens": cu["context_cached_tokens"],
+                        "context_cache_write_tokens": cu["context_cache_write_tokens"],
                         "context_window": cu["context_window"],
                         "cost_usd": round(cu["cost_usd"], 6),
                         "cost_known": cu["cost_known"],
@@ -552,9 +570,12 @@ class SubagentHost:
         total = {
             "input_tokens": self_u["input_tokens"] + sub["input_tokens"],
             "cached_tokens": self_u["cached_tokens"] + sub["cached_tokens"],
+            "cache_write_tokens": self_u["cache_write_tokens"] + sub["cache_write_tokens"],
             "output_tokens": self_u["output_tokens"] + sub["output_tokens"],
             "reasoning_tokens": self_u["reasoning_tokens"] + sub["reasoning_tokens"],
             "context_tokens": self_u["context_tokens"] + sub["context_tokens"],
+            "context_cached_tokens": self_u["context_cached_tokens"] + sub["context_cached_tokens"],
+            "context_cache_write_tokens": self_u["context_cache_write_tokens"] + sub["context_cache_write_tokens"],
             "context_window": self_u["context_window"],
             "cost_usd": round(self_u["cost_usd"] + sub["cost_usd"], 6),
             "cost_known": (self_u["cost_known"] or self_u["input_tokens"] == 0) and sub["cost_known"],
@@ -619,8 +640,11 @@ class SubagentHost:
             "cost_known": own_usage["cost_known"],
             "input_tokens": own_usage["input_tokens"],
             "cached_tokens": own_usage["cached_tokens"],
+            "cache_write_tokens": own_usage["cache_write_tokens"],
             "output_tokens": own_usage["output_tokens"],
             "context_tokens": own_usage["context_tokens"],
+            "context_cached_tokens": own_usage["context_cached_tokens"],
+            "context_cache_write_tokens": own_usage["context_cache_write_tokens"],
             "context_window": own_usage["context_window"],
             "updated": updated,
             "since": since,
