@@ -1200,8 +1200,13 @@
         const figures = el("div", "usage-figures");
         const stat = (label, n) => { const box = el("div", "usage-stat");
           box.append(el("span", "", label), el("b", "", n)); return box; };
-        figures.append(stat(tr("Conversations", "会话"), found.length.toLocaleString()),
-          stat(tr("Per conversation", "平均每个会话"), found.length ? money(cost / found.length) : "—"),
+        const roots = found.filter((s) => !s.is_subagent);
+        const subCount = found.length - roots.length;
+        const convCount = roots.length || found.length;
+        figures.append(
+          stat(tr("Conversations", "会话"),
+            subCount > 0 ? `${convCount.toLocaleString()} (+${subCount.toLocaleString()} sub)` : convCount.toLocaleString()),
+          stat(tr("Per conversation", "平均每个会话"), convCount ? money(cost / convCount) : "—"),
           stat(tr("Input tokens", "输入 tokens"), tokens(found.reduce((n, s) => n + (s.input || 0), 0))),
           stat(tr("Output tokens", "输出 tokens"), tokens(found.reduce((n, s) => n + (s.output || 0), 0))));
         overview.append(figures);

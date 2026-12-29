@@ -137,7 +137,13 @@
           <button id="send" class="round" type="submit" title="Send (Enter)"></button>
         </div>
       </form>
-      <div id="hint"></div>
+      <div id="hint">
+        <span id="hint-keys"></span>
+        <span id="meter-wrap" hidden>
+          <button id="meter" type="button" aria-describedby="meter-card"></button>
+          <span id="meter-card" role="tooltip" hidden></span>
+        </span>
+      </div>
     </div>
   </main>
 

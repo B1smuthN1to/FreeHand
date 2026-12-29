@@ -2148,6 +2148,16 @@ function showEvent(ev) {
       }
       break;
     case "tool_start":
+      if (ev.usage && view.state && !view.replaying) {
+        view.state = {
+          ...view.state,
+          usage: ev.usage,
+          context_tokens: ev.usage.self?.context_tokens ?? view.state.context_tokens,
+          context_window: ev.usage.self?.context_window ?? view.state.context_window,
+          model_calls: ev.usage.self?.model_calls ?? view.state.model_calls,
+        };
+        drawMeter();
+      }
       view.callNodes = new Set();
       closeBlocks();
       view.tool = addTool(ev.name, ev.args);
@@ -3334,6 +3344,7 @@ function setState(state) {
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
   if (!state) { setChanges(null); hint(); return; }
   hint();
+  if (view.drawer === "context") refreshContextDrawer();
 }
 
 function projectName(path) {
@@ -3556,6 +3567,139 @@ function drawModel() {
   chip.hidden = !from.model;
 }
 
+const formatCost = (u, { showZero = false } = {}) => {
+  if (!u) return "";
+  if (u.cost_known === false && !u.any_priced) return "";
+  const v = Number(u.cost_usd || 0);
+  if (!showZero && !u.any_priced && !v) return "";
+  const prefix = u.plan ? "≈" : "";
+  const suffix = u.cost_known === false ? "+" : "";
+  if (v > 0 && v < 0.01) return `${prefix}$${v.toFixed(4)}${suffix}`;
+  return `${prefix}$${v.toFixed(2)}${suffix}`;
+};
+
+const sessionUsage = (st) => {
+  if (!st) return null;
+  if (st.usage && st.usage.self && st.usage.total) return st.usage;
+  const own = {
+    input_tokens: st.input_tokens || 0,
+    cached_tokens: st.cached_tokens || 0,
+    output_tokens: st.output_tokens || 0,
+    reasoning_tokens: st.reasoning_tokens || 0,
+    context_tokens: st.context_tokens || 0,
+    context_window: st.context_window || null,
+    cost_usd: 0,
+    cost_known: Boolean(st.cost),
+    any_priced: Boolean(st.cost),
+    plan: String(st.cost || "").startsWith("≈"),
+    model_calls: st.model_calls || 0,
+  };
+  return {
+    self: own,
+    subagents: {
+      input_tokens: 0, cached_tokens: 0, output_tokens: 0, reasoning_tokens: 0,
+      context_tokens: 0, context_window: null, cost_usd: 0, cost_known: true,
+      any_priced: false, plan: false, model_calls: 0, count: 0, running: 0,
+    },
+    total: own,
+  };
+};
+
+let contextScope = recall("freehand.contextScope", "total");
+let contextRefreshTimer = 0;
+
+function refreshContextDrawer() {
+  if (view.drawer !== "context" || !view.session) return;
+  clearTimeout(contextRefreshTimer);
+  contextRefreshTimer = setTimeout(() => {
+    if (view.drawer === "context" && view.session) void showContext({ silent: true });
+  }, 150);
+}
+
+function drawMeter() {
+  const wrap = $("meter-wrap"), btn = $("meter"), card = $("meter-card");
+  if (!wrap || !btn || !card) return;
+  const st = view.state;
+  if (!view.session || !st) {
+    wrap.hidden = true;
+    card.hidden = true;
+    return;
+  }
+  const usage = sessionUsage(st);
+  const selfU = usage.self, subU = usage.subagents, totU = usage.total;
+  const hasSubs = (subU.count || 0) > 0;
+  const ctxUsed = selfU.context_tokens || st.context_tokens || 0;
+  const ctxWin = selfU.context_window || st.context_window || 0;
+  const share = ctxWin && ctxUsed ? Math.min(1, ctxUsed / ctxWin) : null;
+  const pct = share !== null ? Math.round(share * 100) : null;
+  const activeCost = (hasSubs && contextScope === "self") ? formatCost(selfU) : formatCost(totU) || st.cost || "";
+  const hasAnyTokens = totU.input_tokens > 0 || totU.output_tokens > 0 || ctxUsed > 0;
+
+  if (!hasAnyTokens && !activeCost && !ctxWin && !hasSubs) {
+    wrap.hidden = true;
+    card.hidden = true;
+    return;
+  }
+
+  wrap.hidden = false;
+  btn.setAttribute("aria-expanded", String(view.drawer === "context"));
+  btn.replaceChildren();
+
+  if (ctxWin) {
+    const bar = el("span", "meter-bar" + (pct !== null && pct >= 85 ? " full" : pct !== null && pct >= 65 ? " high" : ""));
+    const fill = el("i");
+    fill.style.setProperty("--pct", String(pct ?? 0));
+    bar.append(fill);
+    btn.append(bar);
+    btn.append(el("span", "meter-ctx", pct !== null ? `${tokens(ctxUsed)} / ${tokens(ctxWin)} (${pct}%)`
+      : `0 / ${tokens(ctxWin)}`));
+  } else if (ctxUsed) {
+    btn.append(el("span", "meter-ctx", `${tokens(ctxUsed)} ctx`));
+  } else {
+    btn.append(el("span", "meter-ctx", "Context"));
+  }
+
+  if (activeCost) {
+    btn.append(el("span", "meter-sep", "·"), el("span", "meter-cost", activeCost));
+  }
+  if (hasSubs) {
+    const subTag = subU.running > 0 ? `+${subU.running}/${subU.count} sub` : `+${subU.count} sub`;
+    btn.append(el("span", "meter-sub", subTag));
+  }
+  btn.title = "Context and cost breakdown";
+
+  // Build hover/focus breakdown card
+  const row = (label, val) => {
+    const r = el("span", "mc-row");
+    r.append(el("span", "mc-label", label), el("span", "mc-val", val));
+    return r;
+  };
+  const cardItems = [el("span", "mc-head", hasSubs ? "Context & cost (with subagents)" : "Context & cost")];
+  if (ctxWin) {
+    cardItems.push(row("Context window", `${tokens(ctxUsed)} / ${tokens(ctxWin)}` + (pct !== null ? ` (${pct}%)` : "")));
+  } else if (ctxUsed) {
+    cardItems.push(row("Context", `${tokens(ctxUsed)} tokens`));
+  }
+  const selfCost = formatCost(selfU, { showZero: selfU.any_priced }) || st.cost || "—";
+  const selfTok = `${tokens(selfU.input_tokens)} in · ${tokens(selfU.output_tokens)} out`;
+  cardItems.push(row("This session", `${selfTok}${selfCost !== "—" ? ` · ${selfCost}` : ""}`));
+  if (hasSubs) {
+    const subCost = formatCost(subU, { showZero: subU.any_priced }) || (subU.cost_known === false ? "unpriced" : "—");
+    const subTok = `${tokens(subU.input_tokens)} in · ${tokens(subU.output_tokens)} out`;
+    cardItems.push(row(`Subagents (${subU.count})`, `${subTok}${subCost !== "—" ? ` · ${subCost}` : ""}`));
+    cardItems.push(el("span", "mc-rule"));
+    const totCost = formatCost(totU, { showZero: totU.any_priced }) || "—";
+    const totTok = `${tokens(totU.input_tokens)} in · ${tokens(totU.output_tokens)} out`;
+    cardItems.push(row("Combined total", `${totTok}${totCost !== "—" ? ` · ${totCost}` : ""}`));
+  } else if (selfU.cached_tokens > 0 && selfU.input_tokens > 0) {
+    const cachePct = Math.round(100 * selfU.cached_tokens / selfU.input_tokens);
+    cardItems.push(row("Cached input", `${tokens(selfU.cached_tokens)} (${cachePct}%)`));
+  }
+  cardItems.push(el("span", "mc-foot", "Click to inspect transcript & usage breakdown"));
+  card.replaceChildren(...cardItems);
+  card.hidden = false;
+}
+
 function hint() {
   const busy = view.state && view.state.busy;
   const stopping = busy && view.state && view.state.stopping;
@@ -3564,7 +3708,10 @@ function hint() {
       : `Enter sends for the next step · ${MOD}Enter queues · Esc stops`)
     : view.state && view.state.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes"
       : `Enter sends · ${MOD}Enter queues · Shift+Enter new line`;
-  $("hint").replaceChildren(el("span", "", left));
+  const keys = $("hint-keys");
+  if (keys) keys.textContent = left;
+  else $("hint").replaceChildren(el("span", "", left));
+  drawMeter();
 }
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
@@ -6274,6 +6421,7 @@ function openDrawer(kind, title, tools, body) {
   $("drawer").hidden = false;
   $("app").classList.add("drawer");
   window.freehandPanels?.drawTabs(kind);
+  drawMeter();
   restoreReading(reading);
   $("app").classList.remove("nav");
   drawSideButtons();
@@ -6304,6 +6452,7 @@ function closeDrawer() {
   $("drawer").hidden = true;
   $("app").classList.remove("drawer", "nav");
   window.freehandPanels?.drawTabs(null);
+  drawMeter();
   restoreReading(reading);
   drawSideButtons();
   if (returnFocus) {
@@ -6765,12 +6914,134 @@ function pickRewind() {
 const KINDS = { user: ["You", "#3a78ff"], assistant: ["The model", "#7a4dff"], reasoning: ["Thinking", "#d43dd0"],
                 call: ["Commands", "#ff4d8d"], result: ["Output", "#ff8a2a"], note: ["Notes", "#9aa0a8"] };
 
-const showContext = guard(async () => {
-  if (!view.session) { toast("no session yet"); return; }
+const showContext = guard(async ({ silent = false } = {}) => {
+  if (!view.session) { if (!silent) toast("no session yet"); return; }
   const load = sessionLoad;
   const request = ++drawerRequest;
   const data = await api(at("context"));
   if (load !== sessionLoad || request !== drawerRequest) return;
+  if (silent && view.drawer !== "context") return;
+  const scrollTop = view.drawer === "context" ? $("drawer-body").scrollTop : 0;
+
+  if (data.usage && view.state && view.state.id === view.session) {
+    view.state = { ...view.state, usage: data.usage };
+    drawMeter();
+  }
+
+  const usage = data.usage || sessionUsage(view.state);
+  const selfU = usage?.self || {};
+  const subU = usage?.subagents || { count: 0 };
+  const totU = usage?.total || selfU;
+  const agents = Array.isArray(usage?.agents) ? usage.agents : [];
+  const hasSubs = (subU.count || 0) > 0;
+
+  const usageBox = el("div", "ctx-usage-box");
+  const renderUsageSummary = () => {
+    usageBox.replaceChildren();
+    const active = (hasSubs && contextScope === "self") ? selfU : totU;
+    if (hasSubs) {
+      const head = el("div", "ctx-panel-head");
+      const seg = el("div", "seg");
+      seg.setAttribute("role", "group");
+      seg.setAttribute("aria-label", "Usage scope");
+      for (const [key, label] of [["total", "Session + subagents"], ["self", "This session only"]]) {
+        const b = el("button", contextScope === key ? "on" : "", label);
+        b.type = "button";
+        b.dataset.scope = key;
+        b.addEventListener("click", () => {
+          contextScope = key;
+          keep("freehand.contextScope", key);
+          renderUsageSummary();
+          drawMeter();
+        });
+        seg.append(b);
+      }
+      const subNote = el("span", "ctx-sub-note", subU.running > 0
+        ? `${plural(subU.count, "subagent")} (${subU.running} running)`
+        : plural(subU.count, "subagent"));
+      head.append(seg, subNote);
+      usageBox.append(head);
+    }
+
+    const stats = el("div", "ctx-stats");
+    const stat = (label, value, sub = "") => {
+      const box = el("div", "ctx-stat");
+      box.append(el("span", "", label), el("b", "", value));
+      if (sub) box.append(el("small", "", sub));
+      return box;
+    };
+    const usedCtx = data.tokens || selfU.context_tokens || 0;
+    const ctxPct = data.window && usedCtx ? `${Math.round(100 * Math.min(1, usedCtx / data.window))}% of window` : "";
+    const ctxVal = data.window ? `${tokens(usedCtx)} / ${tokens(data.window)}` : tokens(usedCtx);
+    const costVal = formatCost(active, { showZero: active.any_priced })
+      || (active.cost_known === false ? "Unpriced" : "$0.00");
+    const costSub = active.cost_known === false && active.any_priced
+      ? "Partial (unpriced model included)"
+      : active.plan ? "At API prices" : plural(active.model_calls || 0, "model call");
+    const cacheSub = active.input_tokens > 0 && active.cached_tokens > 0
+      ? `${Math.round(100 * active.cached_tokens / active.input_tokens)}% cached` : "";
+    stats.append(
+      stat("Context", ctxVal, ctxPct),
+      stat("Cost", costVal, costSub),
+      stat("Input tokens", tokens(active.input_tokens || 0), cacheSub),
+      stat("Output tokens", tokens(active.output_tokens || 0),
+        active.reasoning_tokens ? `${tokens(active.reasoning_tokens)} reasoning` : ""),
+    );
+    usageBox.append(stats);
+
+    if (hasSubs) {
+      usageBox.append(el("div", "ctx-section-title", "Usage by agent"));
+      const tbl = el("table", "ctx-agents");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const [label, num] of [["Agent", false], ["Context", true], ["Tokens", true], ["Cost", true]]) {
+        hr.append(el("th", num ? "num" : "", label));
+      }
+      thead.append(hr);
+      tbl.append(thead);
+      const tbody = el("tbody");
+
+      const addRow = (entry, { isSelf = false, isTotal = false } = {}) => {
+        const tr = el("tr", isTotal ? "ctx-total-row" : "");
+        const nameTd = el("td");
+        if (isTotal) {
+          nameTd.textContent = "Combined total";
+        } else if (isSelf) {
+          const title = view.state?.title || "This session";
+          nameTd.append(el("span", "ctx-agent-title", `${title} (this session)`));
+        } else {
+          const btn = el("button", "ctx-agent-link");
+          btn.type = "button";
+          btn.style.paddingLeft = `${Math.max(0, (entry.depth || 1) - 1) * 12}px`;
+          const dot = el("span", `sub-dot ${entry.busy ? "working" : ["error", "failed", "interrupted"].includes(entry.status) ? "failed" : "done"}`);
+          btn.append(dot, el("span", "ctx-agent-title", entry.title || entry.id));
+          btn.title = `Open ${entry.title || entry.id}`;
+          btn.addEventListener("click", () => {
+            if (window.freehandSubagents?.navigate) window.freehandSubagents.navigate(entry.id);
+            else void guard(openSession)(entry.id);
+          });
+          nameTd.append(btn);
+          if (entry.model) nameTd.append(el("div", "ctx-agent-model", modelLabel(entry.model)));
+        }
+        const ctxStr = isTotal ? "—"
+          : entry.context_window ? `${tokens(entry.context_tokens || 0)} / ${tokens(entry.context_window)}`
+          : tokens(entry.context_tokens || 0);
+        const tokStr = `${tokens(entry.input_tokens || 0)} / ${tokens(entry.output_tokens || 0)}`;
+        const cStr = formatCost(entry, { showZero: entry.any_priced ?? (entry.cost_known !== false && entry.input_tokens > 0) })
+          || (entry.cost_known === false ? "—" : "$0.00");
+        tr.append(nameTd, el("td", "num", ctxStr), el("td", "num", tokStr), el("td", "num", cStr));
+        tbody.append(tr);
+      };
+
+      addRow(selfU, { isSelf: true });
+      for (const a of agents) addRow(a);
+      addRow(totU, { isTotal: true });
+      tbl.append(tbody);
+      usageBox.append(tbl);
+    }
+  };
+  renderUsageSummary();
+
   const used = data.tokens || data.items.reduce((n, i) => n + i.tokens, 0);
   const lede = el("p", "lede", `${plural(data.items.length, "item")}, about ${tokens(used)} tokens`
     + (data.window ? ` of ${tokens(data.window)}. ` : ". ")
@@ -6812,7 +7083,9 @@ const showContext = guard(async () => {
   });
   const path = el("button", "btn", "Copy the file's path");
   path.addEventListener("click", () => copy(data.path, "path copied"));
-  openDrawer("context", "The model's context", [path], [lede, strip, legend, table]);
+  openDrawer("context", "The model's context", [path],
+    [usageBox, el("div", "ctx-section-title", "Transcript"), lede, strip, legend, table]);
+  if (silent) $("drawer-body").scrollTop = scrollTop;
 });
 
 // ---- settings -----------------------------------------------------------------------------------------------------
@@ -7500,6 +7773,10 @@ for (const kind of ["mouseenter", "focus"]) {
   $("service").addEventListener(kind, () => drawService(serviceLimits.name || "", true));
 }
 $("model").addEventListener("click", () => pickModelAndEffort());
+$("meter")?.addEventListener("click", () => {
+  if (view.drawer === "context") closeDrawer();
+  else void showContext();
+});
 $("drawer-close").addEventListener("click", closeDrawer);
 $("latest").addEventListener("click", () => {
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) { toBottom(); return; }
@@ -7624,10 +7901,13 @@ for (const node of [log, $("drawer-body")]) node.addEventListener("click", (even
 $("more").addEventListener("click", () => {
   if (!view.session || !view.state) return;
   const st = view.state;
+  const u = sessionUsage(st);
+  const hasSubs = (u?.subagents?.count || 0) > 0;
   const used = st.context_window ? `${tokens(st.context_tokens)} of ${tokens(st.context_window)} tokens in context`
     : "";
+  const costLabel = hasSubs ? formatCost(u.total) : (formatCost(u?.self) || st.cost || "");
   popMenu($("more"), sessionMenu(view.session, st.title, st, $("more"), [
-    ...(used || st.cost ? [[used, st.cost].filter(Boolean).join(" · ")] : []),
+    ...(used || costLabel ? [[used, costLabel + (hasSubs && costLabel ? ` (+${u.subagents.count} sub)` : "")].filter(Boolean).join(" · ")] : []),
     ["Undo those changes", () => undo()],
     ["Go back to an earlier message", () => pickRewind()],
     ["Look inside the model's context", () => showContext()],

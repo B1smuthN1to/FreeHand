@@ -45,6 +45,7 @@ def _configure_fake(tmp_path: Path, url: str) -> None:
     session.save_setting("api_base", url)
     session.save_setting("auth", "none")
     session.save_setting("model", "gpt-5")
+    session.save_setting("context_window", 200_000)
     session.save_setting("session_titles", "off")
     session.set_trust(tmp_path, True)
 
@@ -357,6 +358,38 @@ def test_web_subagents_browser_navigation_and_previews(client, chrome_page):
         page.eval("document.querySelector('.sub-badge').click()")
         page.wait_for("document.querySelectorAll('.sub-side-tree .sub-node').length === 2", timeout=20)
 
+        # Main-interface context & cost meter shows context window, combined cost, and +2 sub badge.
+        page.wait_for("document.querySelector('#meter-wrap') && !document.querySelector('#meter-wrap').hidden",
+                      timeout=20)
+        meter_text = page.eval("document.querySelector('#meter').textContent")
+        assert "/ 200K" in meter_text
+        assert "+2 sub" in meter_text
+        card_text = page.eval("document.querySelector('#meter-card').textContent")
+        assert "Subagents (2)" in card_text
+        assert "Combined total" in card_text
+
+        # Clicking the main meter opens the Context & Usage drawer with scope toggle and clickable agent breakdown.
+        page.eval("document.querySelector('#meter').click()")
+        page.wait_for("view.drawer === 'context' && document.querySelectorAll('#drawer-body .ctx-agents tbody tr').length === 4",
+                      timeout=20)
+        ctx_text = page.eval("document.querySelector('#drawer-body').textContent")
+        assert "Child Agent" in ctx_text and "Leaf Agent" in ctx_text and "Combined total" in ctx_text
+        total_in = page.eval("[...document.querySelectorAll('#drawer-body .ctx-stat')]"
+                             ".find(s => s.textContent.includes('Input tokens')).querySelector('b').textContent")
+        page.eval("document.querySelector('#drawer-body .seg button[data-scope=\"self\"]').click()")
+        self_in = page.eval("[...document.querySelectorAll('#drawer-body .ctx-stat')]"
+                            ".find(s => s.textContent.includes('Input tokens')).querySelector('b').textContent")
+        assert total_in != self_in
+        page.eval("document.querySelector('#drawer-body .seg button[data-scope=\"total\"]').click()")
+
+        # Clicking a subagent row inside the Context & Usage breakdown navigates directly to it.
+        page.eval("[...document.querySelectorAll('#drawer-body .ctx-agent-link')]"
+                  ".find(b => b.textContent.includes('Child Agent')).click()")
+        page.wait_for("document.querySelector('#crumb.subagent-crumbs')?.textContent.includes('Root Explorer')",
+                      timeout=20)
+        page.eval("document.querySelector('.crumb-link').click()")
+        page.wait_for(f"view.session === {json.dumps(root_id)}", timeout=20)
+
         # Activity panel shows subagent lineage and last-turn preview.
         page.eval("document.querySelector('#inbox').click()")
         page.wait_for("Boolean(document.querySelector('#drawer-body .act-tabs [data-filter=\"all\"]'))", timeout=20)
@@ -366,5 +399,94 @@ def test_web_subagents_browser_navigation_and_previews(client, chrome_page):
         assert "Subagent of Child Agent" in act_text
         assert "Leaf preview ready." in act_text
         assert not page.exceptions
+    finally:
+        srv.close()
+
+
+def test_subagent_usage_and_cost_rollup(client):
+    """Recursive usage/cost rollup aggregates self, child, and grandchild across state, context, and tree APIs."""
+    def respond(body):
+        text = _last_user_text(body)
+        outputs = _tool_outputs(body)
+        if "COST_LEAF" in text:
+            return [say("Leaf done.")]
+        if "COST_CHILD" in text:
+            if not outputs:
+                return [call("spawn_subagent", 1, task="COST_LEAF", title="Cost Leaf", wait=True)]
+            return [say("Child done.")]
+        if "COST_ROOT" in text:
+            if not outputs:
+                return [call("spawn_subagent", 1, task="COST_CHILD", title="Cost Child", wait=True)]
+            return [say("Root done.")]
+        return [say("Ok.")]
+
+    srv = FakeResponses([respond] * 10)
+    try:
+        _configure_fake(client.hub.cwd, srv.url)
+        root_id = _create_root(client, "Cost Root")
+        root_ctl = client.hub.controller(root_id)
+
+        status, _ = client.request(f"/api/sessions/{root_id}/message", {"text": "COST_ROOT"})
+        assert status == 200
+        wait_until(lambda: not root_ctl.busy and root_ctl.agent.meta.get("turn", 0) >= 2, timeout=15)
+
+        st_tree, tree = client.request(f"/api/sessions/{root_id}/subagents")
+        assert st_tree == 200
+        child_id = tree["children"][0]["id"]
+        leaf_id = tree["children"][0]["children"][0]["id"]
+
+        # Seed distinct token & cost numbers to verify exact recursive summation.
+        for sid, inp, out, cached, ctx, cost, known in [
+            (root_id, 1000, 200, 300, 1200, 0.10, True),
+            (child_id, 2000, 400, 500, 2400, 0.25, True),
+            (leaf_id, 3000, 600, 100, 3600, 0.40, True),
+        ]:
+            ctl = client.hub.controller(sid)
+            ctl.agent.meta.update({
+                "input_tokens": inp, "output_tokens": out, "cached_tokens": cached,
+                "last_context_tokens": ctx, "cost_usd": cost, "cost_known": known,
+            })
+
+        state = root_ctl.state()
+        u = state["usage"]
+        assert u["self"]["input_tokens"] == 1000
+        assert u["self"]["cost_usd"] == pytest.approx(0.10)
+        assert u["subagents"]["count"] == 2
+        assert u["subagents"]["input_tokens"] == 5000
+        assert u["subagents"]["output_tokens"] == 1000
+        assert u["subagents"]["cached_tokens"] == 600
+        assert u["subagents"]["cost_usd"] == pytest.approx(0.65)
+        assert u["total"]["input_tokens"] == 6000
+        assert u["total"]["output_tokens"] == 1200
+        assert u["total"]["cost_usd"] == pytest.approx(0.75)
+        assert u["total"]["cost_known"] is True
+
+        st_ctx, ctx_payload = client.request(f"/api/sessions/{root_id}/context")
+        assert st_ctx == 200
+        assert ctx_payload["usage"]["total"]["cost_usd"] == pytest.approx(0.75)
+        agent_rows = ctx_payload["usage"]["agents"]
+        assert [a["id"] for a in agent_rows] == [child_id, leaf_id]
+        assert [a["depth"] for a in agent_rows] == [1, 2]
+        assert agent_rows[0]["cost_usd"] == pytest.approx(0.25)
+        assert agent_rows[1]["cost_usd"] == pytest.approx(0.40)
+
+        # Unpriced leaf marks rollup as partial (cost_known=False, any_priced=True) while keeping known cost.
+        leaf_ctl = client.hub.controller(leaf_id)
+        leaf_ctl.agent.meta["cost_known"] = False
+        u_partial = root_ctl.state()["usage"]
+        assert u_partial["subagents"]["cost_known"] is False
+        assert u_partial["subagents"]["any_priced"] is True
+        assert u_partial["subagents"]["cost_usd"] == pytest.approx(0.25)
+        assert u_partial["total"]["cost_known"] is False
+        assert u_partial["total"]["any_priced"] is True
+        assert u_partial["total"]["cost_usd"] == pytest.approx(0.35)
+
+        # Workbench usage endpoint flags subagent rows separately for accurate root vs subagent accounting.
+        st_wb, wb_usage = client.request("/api/workbench/usage")
+        assert st_wb == 200
+        by_id = {r["id"]: r for r in wb_usage["items"]}
+        assert by_id[root_id]["is_subagent"] is False
+        assert by_id[child_id]["is_subagent"] is True
+        assert by_id[leaf_id]["is_subagent"] is True
     finally:
         srv.close()

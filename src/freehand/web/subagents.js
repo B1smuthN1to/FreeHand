@@ -153,6 +153,10 @@
         storeTree(data);
         if (data.root_id && data.ancestors?.length) expanded.add(data.root_id);
         if (sid === view.session) {
+          if (data.usage && view.state && view.state.id === sid) {
+            view.state = { ...view.state, usage: data.usage };
+            if (typeof drawMeter === "function") drawMeter();
+          }
           drawHeader();
           syncInlineCards();
           if (view.drawer === "subagents") drawDrawer();
@@ -194,9 +198,16 @@
   function onEvent(ev) {
     if (!ev) return;
     if (ev.type === "subagents_changed") {
-      if (view.state && ev.counts && (!ev.source || ev.source !== view.session || ev.counts.total >= 0)) {
-        view.state = { ...view.state, subagent_counts: ev.counts };
+      if (view.state) {
+        const patch = {};
+        if (ev.counts && (!ev.source || ev.source !== view.session || ev.counts.total >= 0)) {
+          patch.subagent_counts = ev.counts;
+        }
+        if (ev.usage) patch.usage = ev.usage;
+        if (Object.keys(patch).length) view.state = { ...view.state, ...patch };
       }
+      if (typeof drawMeter === "function") drawMeter();
+      if (typeof refreshContextDrawer === "function") refreshContextDrawer();
       invalidate(view.session);
       if (typeof pollOverview === "function") pollOverview(true);
     } else if (ev.type === "idle" || ev.type === "turn_end") {
@@ -244,6 +255,13 @@
     const metaParts = [];
     if (node.model && typeof modelLabel === "function") metaParts.push(modelLabel(node.model));
     if (node.turns) metaParts.push(plural(node.turns, "turn"));
+    if (node.context_tokens) {
+      metaParts.push(node.context_window ? `${tokens(node.context_tokens)}/${tokens(node.context_window)}`
+        : `${tokens(node.context_tokens)} ctx`);
+    }
+    if (node.cost != null && node.cost > 0) {
+      metaParts.push(node.cost < 0.01 ? `$${node.cost.toFixed(4)}` : `$${node.cost.toFixed(2)}`);
+    }
     const descCount = node.subagent_counts?.total || 0;
     if (descCount > 0) {
       const running = node.subagent_counts?.running || 0;

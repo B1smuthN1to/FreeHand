@@ -518,6 +518,7 @@ class Controller:
         sub_counts = (self.subagents_host.counts(self.dir.name) if self.subagents_host is not None
                       else {"direct": len(info.get("subagent_ids") or []),
                             "total": len(info.get("subagent_ids") or []), "running": 0, "failed": 0})
+        usage = self._usage_summary(sub_counts)
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
@@ -526,6 +527,7 @@ class Controller:
                 "subagent": info.get("subagent"),
                 "ancestors": session.ancestors(self.dir) if self.is_subagent else [],
                 "subagent_counts": sub_counts,
+                "usage": usage,
                 "last_turn": self.last_turn_preview(),
                 "image_max_bytes": attachments.budget(cfg),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
@@ -545,6 +547,23 @@ class Controller:
                 "undo_off": self.snaps.disabled, "queued": queued,
                 "questions": self.questions.snapshot(),
                 "queued_messages": waiting, "pending": dict(self.pending)}
+
+    def _usage_summary(self, sub_counts: dict[str, int] | None = None, *,
+                       include_breakdown: bool = False) -> dict[str, Any]:
+        if self.subagents_host is not None and (include_breakdown or (sub_counts and sub_counts.get("total"))):
+            return self.subagents_host.usage(self.dir.name, include_breakdown=include_breakdown)
+        own = subagents.SubagentHost._usage_of(self.agent.meta, self.agent.cfg)
+        own["cost_usd"] = round(own["cost_usd"], 6)
+        empty_sub = {
+            "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
+            "context_tokens": 0, "context_window": None, "cost_usd": 0.0,
+            "cost_known": True, "any_priced": False, "plan": False, "model_calls": 0,
+            "count": 0, "running": 0,
+        }
+        out: dict[str, Any] = {"self": own, "subagents": empty_sub, "total": dict(own)}
+        if include_breakdown:
+            out["agents"] = []
+        return out
 
     def questions_changed(self) -> None:
         self.emit({"type": "questions_changed", "state": self.state()})
@@ -682,7 +701,9 @@ class Controller:
             elif event in ("response.output_item.done", "response.completed", "response.reasoning_summary_part.done"):
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
+            sub_counts = self.subagents_host.counts(self.dir.name) if self.subagents_host is not None else None
+            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"],
+                       "usage": self._usage_summary(sub_counts)})
             if data["name"] == "bash":
                 self.follow_output()
         elif kind == "tool_end":
@@ -1486,7 +1507,8 @@ class Controller:
         for r in rows:                               # the API counts tokens for the whole; an item gets its share
             r["tokens"] = round(tokens * r["chars"] / total) if tokens else round(r["chars"] / 4)
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
-                "path": str(self.dir / "transcript.json")}
+                "path": str(self.dir / "transcript.json"),
+                "usage": self._usage_summary(include_breakdown=True)}
 
     def move(self, connection: Any, model: Any) -> None:
         """Continue this conversation on *model* of another saved connection."""

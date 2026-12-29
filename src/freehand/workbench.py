@@ -496,7 +496,8 @@ class Workbench:
                             "summary": str(ended.get("summary") or "") if outcome == state else "",
                             "parent_title": ancestors[-1]["title"] if ancestors else "",
                             "root_id": str(sub_meta.get("root_id") or "") if isinstance(sub_meta, dict) else "",
-                            "depth": int(sub_meta.get("depth") or 0) if isinstance(sub_meta, dict) else 0})
+                            "depth": int(sub_meta.get("depth") or 0) if isinstance(sub_meta, dict) else 0,
+                            "is_subagent": isinstance(sub_meta, dict)})
                 c = self.hub.controllers.get(s["id"])
                 if row["busy"]:                         # for Activity: since when, and what it is at now
                     live = (c.agent.meta if c else None) or meta

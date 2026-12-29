@@ -432,6 +432,142 @@ class SubagentHost:
             stack.extend(session.subagent_ids(cd))
         return {"direct": len(direct), "total": total, "running": running, "failed": failed}
 
+    @staticmethod
+    def _usage_of(meta: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+        input_tokens = int(meta.get("input_tokens") or 0)
+        cached_tokens = int(meta.get("cached_tokens") or 0)
+        output_tokens = int(meta.get("output_tokens") or 0)
+        reasoning_tokens = int(meta.get("reasoning_tokens") or 0)
+        context_tokens = int(meta.get("last_context_tokens") or 0)
+        context_window = cfg.get("context_window")
+        cost_known = bool(meta.get("cost_known", True))
+        cost_usd = float(meta.get("cost_usd") or 0.0) if cost_known else 0.0
+        plan = str(meta.get("auth") or "") == "chatgpt"
+        return {
+            "input_tokens": input_tokens,
+            "cached_tokens": cached_tokens,
+            "output_tokens": output_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "context_tokens": context_tokens,
+            "context_window": context_window,
+            "cost_usd": cost_usd,
+            "cost_known": cost_known,
+            "any_priced": cost_known and input_tokens > 0,
+            "plan": plan,
+            "model_calls": int(meta.get("model_calls") or 0),
+        }
+
+    def usage(self, sid: str, *, include_breakdown: bool = False) -> dict[str, Any]:
+        """Recursive usage and cost rollup for *sid* and all of its descendants."""
+        def blank() -> dict[str, Any]:
+            return {
+                "input_tokens": 0,
+                "cached_tokens": 0,
+                "output_tokens": 0,
+                "reasoning_tokens": 0,
+                "context_tokens": 0,
+                "context_window": None,
+                "cost_usd": 0.0,
+                "cost_known": True,
+                "any_priced": False,
+                "plan": False,
+                "model_calls": 0,
+            }
+
+        d = _session_dir(sid)
+        if d is None:
+            empty = blank()
+            out: dict[str, Any] = {
+                "self": empty,
+                "subagents": {**blank(), "count": 0, "running": 0},
+                "total": blank(),
+            }
+            if include_breakdown:
+                out["agents"] = []
+            return out
+
+        c = self._controllers.get(sid)
+        cfg = (c.agent.cfg if c is not None else None) or _read_json(d / "config.json")
+        _, _, self_meta = self._status_of(sid, d, c)
+        self_u = self._usage_of(self_meta, cfg)
+
+        sub = {**blank(), "count": 0, "running": 0}
+        agents: list[dict[str, Any]] = []
+        seen = {sid}
+
+        def walk(parent_dir: Path, depth: int) -> None:
+            for cid in session.subagent_ids(parent_dir):
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                cd = _session_dir(cid)
+                if cd is None:
+                    continue
+                cc = self._controllers.get(cid)
+                ccfg = (cc.agent.cfg if cc is not None else None) or _read_json(cd / "config.json")
+                busy, status, cmeta = self._status_of(cid, cd, cc)
+                cu = self._usage_of(cmeta, ccfg)
+                sub["count"] += 1
+                if busy:
+                    sub["running"] += 1
+                sub["input_tokens"] += cu["input_tokens"]
+                sub["cached_tokens"] += cu["cached_tokens"]
+                sub["output_tokens"] += cu["output_tokens"]
+                sub["reasoning_tokens"] += cu["reasoning_tokens"]
+                sub["context_tokens"] += cu["context_tokens"]
+                sub["model_calls"] += cu["model_calls"]
+                if cu["cost_known"]:
+                    sub["cost_usd"] += cu["cost_usd"]
+                    if cu["any_priced"]:
+                        sub["any_priced"] = True
+                elif cu["input_tokens"] > 0:
+                    sub["cost_known"] = False
+                if cu["plan"]:
+                    sub["plan"] = True
+                if include_breakdown:
+                    header = _read_json(cd / "session.json")
+                    agents.append({
+                        "id": cid,
+                        "title": str(header.get("title") or "") or session.first_user_text(cd) or cid,
+                        "depth": depth,
+                        "status": status,
+                        "busy": busy,
+                        "model": ccfg.get("model") or "",
+                        "turns": int(cmeta.get("turn") or 0),
+                        "input_tokens": cu["input_tokens"],
+                        "cached_tokens": cu["cached_tokens"],
+                        "output_tokens": cu["output_tokens"],
+                        "reasoning_tokens": cu["reasoning_tokens"],
+                        "context_tokens": cu["context_tokens"],
+                        "context_window": cu["context_window"],
+                        "cost_usd": round(cu["cost_usd"], 6),
+                        "cost_known": cu["cost_known"],
+                        "plan": cu["plan"],
+                        "model_calls": cu["model_calls"],
+                    })
+                walk(cd, depth + 1)
+
+        walk(d, 1)
+        sub["cost_usd"] = round(sub["cost_usd"], 6)
+        total = {
+            "input_tokens": self_u["input_tokens"] + sub["input_tokens"],
+            "cached_tokens": self_u["cached_tokens"] + sub["cached_tokens"],
+            "output_tokens": self_u["output_tokens"] + sub["output_tokens"],
+            "reasoning_tokens": self_u["reasoning_tokens"] + sub["reasoning_tokens"],
+            "context_tokens": self_u["context_tokens"] + sub["context_tokens"],
+            "context_window": self_u["context_window"],
+            "cost_usd": round(self_u["cost_usd"] + sub["cost_usd"], 6),
+            "cost_known": (self_u["cost_known"] or self_u["input_tokens"] == 0) and sub["cost_known"],
+            "any_priced": self_u["any_priced"] or sub["any_priced"],
+            "plan": self_u["plan"] or sub["plan"],
+            "model_calls": self_u["model_calls"] + sub["model_calls"],
+        }
+        self_u["cost_usd"] = round(self_u["cost_usd"], 6)
+        out = {"self": self_u, "subagents": sub, "total": total}
+        if include_breakdown:
+            out["agents"] = agents
+        return out
+
     def node(self, sid: str, *, include_descendants: bool = True, seen: set[str] | None = None) -> dict[str, Any] | None:
         d = _session_dir(sid)
         if d is None:
@@ -453,7 +589,8 @@ class SubagentHost:
                 child = self.node(cid, include_descendants=True, seen=visited)
                 if child is not None:
                     children.append(child)
-        cost = round(float(meta.get("cost_usd") or 0.0), 4) if meta.get("cost_known", True) else None
+        own_usage = self._usage_of(meta, cfg)
+        cost = round(own_usage["cost_usd"], 4) if own_usage["cost_known"] else None
         updated = meta.get("updated")
         if updated is None:
             try:
@@ -479,6 +616,12 @@ class SubagentHost:
             "steps": int(meta.get("model_calls") or 0),
             "commands": int(meta.get("bash_calls") or 0),
             "cost": cost,
+            "cost_known": own_usage["cost_known"],
+            "input_tokens": own_usage["input_tokens"],
+            "cached_tokens": own_usage["cached_tokens"],
+            "output_tokens": own_usage["output_tokens"],
+            "context_tokens": own_usage["context_tokens"],
+            "context_window": own_usage["context_window"],
             "updated": updated,
             "since": since,
             "doing": c.doing if (c is not None and c.busy) else None,
@@ -504,6 +647,7 @@ class SubagentHost:
             "children": current_node["children"] if current_node else [],
             "tree": root_node,
             "counts": self.counts(sid),
+            "usage": self.usage(sid),
         }
 
     def notify_ancestors(self, sid: str, *, force: bool = False) -> None:
@@ -530,8 +674,12 @@ class SubagentHost:
             if aid == sid and not force:
                 continue
             try:
-                ctl.emit({"type": "subagents_changed", "source": sid, "counts": self.counts(aid)},
-                         notify_subagents=False)
+                ctl.emit({
+                    "type": "subagents_changed",
+                    "source": sid,
+                    "counts": self.counts(aid),
+                    "usage": self.usage(aid),
+                }, notify_subagents=False)
             except Exception:  # noqa: BLE001 -- notification failure must not break a running turn
                 pass
 
