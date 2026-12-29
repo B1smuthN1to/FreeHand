@@ -45,7 +45,16 @@ from rich.text import Text
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
                       session, style, tui, updates, usercommands)
 from freehand.runtime import auth, osutil, providers
-from freehand.runtime.agent import PRICING, Agent, Cancelled, SessionBusy, base_model, image_part, plan_signs
+from freehand.runtime.agent import (
+    PRICING,
+    Agent,
+    Cancelled,
+    SessionBusy,
+    base_model,
+    cost_breakdown,
+    image_part,
+    plan_signs,
+)
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
 from freehand.terminal_theme import TerminalTheme
 
@@ -200,46 +209,21 @@ def usage_state(agent: Agent) -> dict[str, Any]:
     """Token and cost breakdown for interfaces showing context, caching cost, and total price."""
     m = agent.meta
     inp = int(m.get("input_tokens") or 0)
-    cached = int(m.get("cached_tokens") or 0)
-    written = int(m.get("cache_write_tokens") or 0)
-    out = int(m.get("output_tokens") or 0)
-    reasoning = int(m.get("reasoning_tokens") or 0)
     cost_known = bool(m.get("cost_known", True))
     cost_usd: float | None = round(float(m.get("cost_usd") or 0.0), 6) if cost_known and inp else None
-    input_cost = read_cost = write_cost = output_cost = cache_cost = None
-    if cost_known and inp:
-        if m.get("cost_breakdown_known") is True:
-            input_cost = round(float(m.get("input_cost_usd") or 0.0), 6)
-            read_cost = round(float(m.get("cache_read_cost_usd") or 0.0), 6)
-            write_cost = round(float(m.get("cache_write_cost_usd") or 0.0), 6)
-            output_cost = round(float(m.get("output_cost_usd") or 0.0), 6)
-            cache_cost = round(read_cost + write_cost, 6)
-        elif m.get("cost_breakdown_known") is not False:
-            # Older session saved before per-bucket costs were tracked: estimate from current model rates.
-            rate = agent._rates(int(m.get("last_context_tokens") or 0))
-            if rate:
-                plain = max(inp - cached - written, 0)
-                input_cost = round(plain * float(rate.get("input", 0)), 6)
-                read_cost = round(cached * float(rate.get("cached_input", 0)), 6)
-                write_cost = round(written * float(rate.get("cache_write", rate.get("input", 0))), 6)
-                output_cost = round(out * float(rate.get("output", 0)), 6)
-                cache_cost = round(read_cost + write_cost, 6)
+    rate = agent._rates(int(m.get("last_context_tokens") or 0)) if (
+        cost_known and inp and m.get("cost_breakdown_known") is None) else None
+    buckets = cost_breakdown(m, agent.cfg, rate=rate)
     return {
         "input_tokens": inp,
-        "cached_tokens": cached,
-        "cache_write_tokens": written,
-        "output_tokens": out,
-        "reasoning_tokens": reasoning,
+        "cached_tokens": int(m.get("cached_tokens") or 0),
+        "cache_write_tokens": int(m.get("cache_write_tokens") or 0),
+        "output_tokens": int(m.get("output_tokens") or 0),
+        "reasoning_tokens": int(m.get("reasoning_tokens") or 0),
         "cost_known": cost_known,
         "cost_approx": m.get("auth") == "chatgpt",
         "cost_usd": cost_usd,
-        "cache_cost_usd": cache_cost,
-        "cache_read_cost_usd": read_cost,
-        "cache_write_cost_usd": write_cost,
-        "input_cost_usd": input_cost,
-        "output_cost_usd": output_cost,
-        "cache_keepalives": int(m.get("cache_keepalives") or 0),
-        "cache_keepalive_cost_usd": round(float(m.get("cache_keepalive_cost_usd") or 0.0), 6),
+        **buckets,
     }
 
 
@@ -296,6 +280,8 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         return urlparse_host(base)
     if provider == "anthropic":
         return "Anthropic API"
+    if provider == providers.GEMINI:
+        return "Google Gemini API"
     if provider == "openai-chat":
         for spec in session.SERVICES.values():
             if spec["provider"] == provider and str(spec.get("api_base") or "").rstrip("/") == base:
@@ -323,6 +309,10 @@ def plan_text(agent: Agent) -> str:
         key = key_text(env)
         return (f"Anthropic API{via} · {key}" if key else f"Anthropic API · {unnamed}" if unnamed
                 else "Anthropic API · no key: freehand login anthropic")
+    if provider == providers.GEMINI:
+        key = key_text(env)
+        return (f"Google Gemini API{via} · {key}" if key else f"Google Gemini API · {unnamed}" if unnamed
+                else "Google Gemini API · no key: freehand login gemini-native")
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
     if provider == "openai-chat":
@@ -341,7 +331,7 @@ def user_item_text(item: Any) -> str:
     """The text of a message the person sent (any provider's format); "" for other items."""
     if not isinstance(item, dict) or item.get("role") != "user":
         return ""
-    content = item.get("content")
+    content = item.get("content") if "content" in item else item.get("parts")
     if isinstance(content, str):
         return content
     return " ".join(str(b.get("text", "")) for b in content or [] if isinstance(b, dict))
@@ -1441,6 +1431,8 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
         return {"role": "assistant", "content": text}
     if provider == providers.ANTHROPIC:
         return {"role": "assistant", "content": [{"type": "text", "text": text}]}
+    if provider == providers.GEMINI:
+        return {"role": "model", "parts": [{"text": text}]}
     return None
 
 
@@ -3653,6 +3645,11 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
             raise connections.DiscoveryGuidance("No Anthropic API key: `freehand login anthropic` saves one "
                                                 f"(or set ${cfg.get('api_key_env')}).")
         return [m["slug"] for m in session.refresh_models(key, cfg["api_base"], provider, timeout=5)]
+    if provider == providers.GEMINI:
+        if not key and str(cfg.get("api_base") or "").rstrip("/") == providers.Gemini.api_base:
+            raise connections.DiscoveryGuidance("No Gemini API key: `freehand login gemini-native` saves one "
+                                                f"(or set ${cfg.get('api_key_env')}).")
+        return [m["slug"] for m in session.refresh_models(key or "", cfg["api_base"], provider, timeout=5)]
     can_list = key or provider == "openai-chat" or cfg.get("auth") == "none"
     return [m["slug"] for m in auth.list_models(key, cfg["api_base"])] if can_list else []
 
@@ -3742,9 +3739,9 @@ def session_rows(found: list[dict[str, Any]], folders: bool = False) -> list[tup
         if folders:                                  # the folder first, and a title short enough to leave it room
             where = short_path(Path(str(s.get("cwd") or "?")))
             where = where if len(where) <= 40 else "…" + where[-39:]          # its end tells folders apart
-            rows.append((tui.fit(title, 44), f"{where} · {tui.ago(s['updated'])} · {calls}{cost}"))
+            rows.append((tui.fit(title, 44), f"{where} · {tui.ago(s['asked'])} · {calls}{cost}"))
         else:
-            rows.append((title, f"{tui.ago(s['updated'])} · {calls}{cost}"))
+            rows.append((title, f"{tui.ago(s['asked'])} · {calls}{cost}"))
     return rows
 
 

@@ -145,6 +145,9 @@ def _url(block: dict[str, Any]) -> str | None:
         while isinstance(raw, dict):
             raw = raw.get("url") or raw.get("image_url")
         return raw or block.get("path")
+    fd = block.get("fileData")
+    if isinstance(fd, dict) and isinstance(fd.get("fileUri"), str) and fd["fileUri"].startswith(PREFIX):
+        return fd["fileUri"]
     return None
 
 
@@ -160,14 +163,20 @@ def _replace(items: list[dict[str, Any]], provider: str, convert: Callable[[str]
             source = block.get("source")
             if isinstance(source, dict) and source.get("type") == "base64":
                 url = f"data:{source.get('media_type')};base64,{source.get('data')}"
+        if inline and isinstance(block.get("inlineData"), dict):
+            inl = block["inlineData"]
+            if inl.get("mimeType") and inl.get("data"):
+                url = f"data:{inl['mimeType']};base64,{inl['data']}"
         if not isinstance(url, str) or not url:
             return block
         cache = {"cache_control": block["cache_control"]} if "cache_control" in block else {}
         try:
             value = convert(url)
         except (OSError, ValueError, RuntimeError) as exc:
-            kind = "input_text" if provider == "openai-responses" else "text"
             reason = (exc.strerror or "could not read image") if isinstance(exc, OSError) else str(exc)
+            if provider == "gemini":
+                return {"text": "[harness] image not sent: " + reason}
+            kind = "input_text" if provider == "openai-responses" else "text"
             return {"type": kind, "text": "[harness] image not sent: " + reason, **cache}
         if value is None:
             return block
@@ -176,6 +185,11 @@ def _replace(items: list[dict[str, Any]], provider: str, convert: Callable[[str]
         if isinstance(raw, dict):
             detail = raw.get("detail", detail)
         options = {"detail": detail} if detail in ("auto", "low", "high") else {}
+        if provider == "gemini":
+            if value.startswith(PREFIX):
+                return {"fileData": {"fileUri": value}}
+            mime, data = value[5:].split(";base64,", 1)
+            return {"inlineData": {"mimeType": mime, "data": data}}
         if provider == "anthropic":
             if value.startswith(PREFIX):
                 source = {"type": "url", "url": value}
@@ -187,14 +201,17 @@ def _replace(items: list[dict[str, Any]], provider: str, convert: Callable[[str]
             return {"type": "input_image", "image_url": value, **options}
         return {"type": "image_url", "image_url": {"url": value, **options}, **cache}
 
-    def message(item: dict[str, Any]) -> dict[str, Any]:
-        old = item["content"]
+    def message(item: dict[str, Any], key: str = "content") -> dict[str, Any]:
+        old = item[key]
         new = [part(b) for b in old]
-        return item if all(a is b for a, b in zip(old, new)) else {**item, "content": new}
+        return item if all(a is b for a, b in zip(old, new)) else {**item, key: new}
 
     # Never interpret a path in free text, an assistant response, or a tool's arguments as an attachment.
-    result = [message(m) if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), list)
-              else m for m in items]
+    result = [
+        message(m, "parts") if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("parts"), list)
+        else message(m) if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), list)
+        else m for m in items
+    ]
     return items if all(a is b for a, b in zip(items, result)) else result
 
 

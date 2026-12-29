@@ -188,6 +188,59 @@ def base_model(model: Any) -> str:
             return low[i:]
     return max((k for k in PRICING if low.endswith("-" + k)), key=len, default=slug)
 
+
+def rates_for(cfg: dict[str, Any], inp: int) -> dict[str, Any]:
+    model = str(cfg.get("model"))
+    pr = cfg.get("pricing_per_token") or PRICING.get(base_model(model)) or cached_pricing(model) or {}
+    return pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
+
+
+def cost_breakdown(meta: dict[str, Any], cfg: dict[str, Any],
+                   rate: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Per-bucket USD costs for *meta*, falling back to current rates on older sessions without recorded buckets."""
+    inp = int(meta.get("input_tokens") or 0)
+    cached = int(meta.get("cached_tokens") or 0)
+    written = int(meta.get("cache_write_tokens") or 0)
+    out = int(meta.get("output_tokens") or 0)
+    cost_known = bool(meta.get("cost_known", True))
+    input_cost = read_cost = write_cost = output_cost = cache_cost = None
+    known: bool | None = None
+    if cost_known and inp:
+        if meta.get("cost_breakdown_known") is True:
+            input_cost = round(float(meta.get("input_cost_usd") or 0.0), 6)
+            read_cost = round(float(meta.get("cache_read_cost_usd") or 0.0), 6)
+            write_cost = round(float(meta.get("cache_write_cost_usd") or 0.0), 6)
+            output_cost = round(float(meta.get("output_cost_usd") or 0.0), 6)
+            cache_cost = round(read_cost + write_cost, 6)
+            known = True
+        elif meta.get("cost_breakdown_known") is not False:
+            resolved = rate if rate is not None else rates_for(cfg, int(meta.get("last_context_tokens") or 0))
+            if resolved:
+                plain = max(inp - cached - written, 0)
+                input_cost = round(plain * float(resolved.get("input", 0)), 6)
+                read_cost = round(cached * float(resolved.get("cached_input", 0)), 6)
+                write_cost = round(written * float(resolved.get("cache_write", resolved.get("input", 0))), 6)
+                output_cost = round(out * float(resolved.get("output", 0)), 6)
+                cache_cost = round(read_cost + write_cost, 6)
+                known = True
+            else:
+                known = False
+        else:
+            known = False
+    elif not cost_known:
+        known = False
+    return {
+        "cost_breakdown_known": known,
+        "cache_cost_usd": cache_cost,
+        "cache_read_cost_usd": read_cost,
+        "cache_write_cost_usd": write_cost,
+        "input_cost_usd": input_cost,
+        "output_cost_usd": output_cost,
+        "cache_keepalives": int(meta.get("cache_keepalives") or 0),
+        "cache_keepalive_cost_usd": round(float(meta.get("cache_keepalive_cost_usd") or 0.0), 6),
+    }
+
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "model": "gpt-6-astra",
     "api_base": "https://api.openai.com/v1",
@@ -227,7 +280,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "_doc": {
         "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
-        "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
+        "provider": ("openai-responses | anthropic | openai-chat | gemini: "
+                     "the API, and the native format of transcript.json"),
         "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
         "auth": "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there "
                 "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
@@ -767,7 +821,8 @@ class Agent:
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
             "cost_usd": 0.0,
-            "last_context_tokens": 0, "model_latency_s": 0.0, "throttle_waits": 0, "throttle_wait_s": 0.0,
+            "last_context_tokens": 0, "last_cached_tokens": 0, "last_cache_write_tokens": 0,
+            "model_latency_s": 0.0, "throttle_waits": 0, "throttle_wait_s": 0.0,
             "tool_calls": 0, "bash_calls": 0, "patches": 0, "images": 0,
             "restarts": 0, "crashes": 0, "transcript_edits": 0, "config_reloads": 0, "prompt_reloads": 0,
             "src_hash": "", "transcript_sha": "", "version": VERSION, "cost_known": True,
@@ -808,6 +863,7 @@ class Agent:
             self.user = "the current user"
         self.provider: Any = _providers.get(None)
         self.user_input: Any = None  # only interfaces that can collect answers install this tool
+        self.subagents: Any = None   # optional host-provided subagent spawning and tracking tool
         self._interactive = True
 
     @property
@@ -819,6 +875,8 @@ class Agent:
         specs = tool_specs(self.user, interactive=self._interactive)
         if self._user_input_enabled:
             specs.append(self.user_input.spec)
+        if self._interactive and self.subagents is not None:
+            specs.extend(self.subagents.specs)
         return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
@@ -985,8 +1043,14 @@ class Agent:
         # the API whose format transcript.json is in.
         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
-        if self._user_input_enabled:
-            self.prompt = self.prompt.replace("Tool: bash.", "Tools: bash, request_user_input.", 1)
+        if self._interactive:
+            names = ["bash"]
+            if self._user_input_enabled:
+                names.append("request_user_input")
+            if self.subagents is not None:
+                names.extend(spec["name"] for spec in self.subagents.specs)
+            if len(names) > 1:
+                self.prompt = self.prompt.replace("Tool: bash.", f"Tools: {', '.join(names)}.", 1)
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1472,9 +1536,7 @@ class Agent:
             self.trace.response(self._req, ok, **fields)
 
     def _rates(self, inp: int) -> dict[str, Any]:
-        model = str(self.cfg.get("model"))
-        pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(model)) or cached_pricing(model) or {}
-        return pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
+        return rates_for(self.cfg, inp)
 
     def account(self, resp: dict[str, Any], *, keepalive: bool = False) -> None:
         u = resp.get("usage") or {}
@@ -1537,6 +1599,11 @@ class Agent:
         m["model_calls"] += 1
         context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
         m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
+        m["last_cached_tokens"] = min(cached, m["last_context_tokens"]) if m["last_context_tokens"] > 0 else 0
+        m["last_cache_write_tokens"] = (
+            min(written, max(m["last_context_tokens"] - m["last_cached_tokens"], 0))
+            if m["last_context_tokens"] > 0 else 0
+        )
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
@@ -1582,6 +1649,8 @@ class Agent:
             return False
         original, original_cfg = self.items, self.cfg
         last_context, context_est = self.meta["last_context_tokens"], self.context_est
+        last_cached = self.meta.get("last_cached_tokens", 0)
+        last_cache_write = self.meta.get("last_cache_write_tokens", 0)
         original_sha = self.transcript_sha
         reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
         self.observe("compaction_start", tokens_before=before, reason=reason)
@@ -1618,6 +1687,8 @@ class Agent:
                 resp = self.call_model()
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
+                self.meta["last_cached_tokens"] = last_cached
+                self.meta["last_cache_write_tokens"] = last_cache_write
                 _, calls, reply = self.provider.digest(resp, False)
                 if (resp.get("status") != "completed" or calls or not reply.strip()
                         or resp.get("refusal") or resp.get("stop_reason") == "refusal"
@@ -1638,11 +1709,13 @@ class Agent:
             self._compacting = False
             self._summary_request = None
             self.meta["last_context_tokens"], self.context_est = last_context, context_est
+            self.meta["last_cached_tokens"] = last_cached
+            self.meta["last_cache_write_tokens"] = last_cache_write
             self.save_meta()
         self._check_cancel()
         # A recovery can replace content or remove fields in place. Keep the rollback history untouched.
         kept = [item.copy() for item in prepared["kept"]]
-        if self.provider.name in (_providers.ANTHROPIC, _providers.RESPONSES):
+        if self.provider.name in (_providers.ANTHROPIC, _providers.RESPONSES, _providers.GEMINI):
             # Signed thinking and encrypted reasoning belong to the prefix the summary replaced.
             self.provider.strip_reasoning(kept)
         replacement = [self.provider.user([{"type": "input_text", "text":
@@ -2002,7 +2075,7 @@ class Agent:
         # A session can move between an interactive interface and a headless script.
         if self._interactive != interactive:
             self._interactive = interactive
-            if self.user_input is not None:
+            if self.user_input is not None or self.subagents is not None:
                 self.load_prompt()
         persistent = self.cfg.get("reasoning_effort") == "persistent"
         deadline = latest_deadline(self.items) if persistent and not interactive else None
@@ -2219,6 +2292,9 @@ class Agent:
                             result = self.tool_bash(args, k)
                         elif name == "request_user_input" and self._user_input_enabled:
                             result = self.user_input(args, self._check_cancel)
+                            self.journal("tool_result", tool=name, result=result)
+                        elif interactive and self.subagents is not None and self.subagents.handles(name):
+                            result = self.subagents(name, args, self._check_cancel)
                             self.journal("tool_result", tool=name, result=result)
                         else:
                             result = f"unknown tool {name}"

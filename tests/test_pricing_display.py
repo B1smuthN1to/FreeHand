@@ -172,3 +172,15 @@ def test_usage_state_handles_keepalive_legacy_sessions_and_unknown_pricing(tmp_p
     uu = ui.usage_state(unpriced)
     assert uu["cost_known"] is False and uu["cost_usd"] is None and uu["cache_cost_usd"] is None
     assert uu["cached_tokens"] == 6_000
+
+    # Gemini /v1beta model caching cost breakdown (e.g. gemini-4-neon: $3/M in, $0.15/M cached, $15/M out).
+    gem = mod.Agent(tmp_path / "gemini")
+    gem.cfg.update(provider="gemini", model="gemini-4-neon", context_window=1_048_576)
+    gem.account({"usage": usage(100_000, cached=80_000, written=0, out=2_000)})
+    gu = ui.usage_state(gem)
+    assert gu["cost_known"] is True
+    assert gu["input_cost_usd"] == pytest.approx(20_000 * 3e-6)
+    assert gu["cache_read_cost_usd"] == pytest.approx(80_000 * 0.15e-6)
+    assert gu["cache_cost_usd"] == pytest.approx(80_000 * 0.15e-6)
+    assert gu["output_cost_usd"] == pytest.approx(2_000 * 15e-6)
+    assert gu["cost_usd"] == pytest.approx(20_000 * 3e-6 + 80_000 * 0.15e-6 + 2_000 * 15e-6)

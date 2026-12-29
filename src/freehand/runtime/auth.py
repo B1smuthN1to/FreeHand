@@ -158,11 +158,14 @@ def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str
     return json.loads(raw) if raw.strip() else {}
 
 
-def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
-    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    with api_opener().open(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+def get_json(url: str, token: str | None = None, timeout: float = 60,
+             headers: dict[str, str] | None = None) -> Any:
+    req_headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    elif token:
+        req_headers["Authorization"] = f"Bearer {token}"
+    with api_opener().open(urllib.request.Request(url, headers=req_headers), timeout=timeout) as resp:
         return json.loads(resp.read())
 
 

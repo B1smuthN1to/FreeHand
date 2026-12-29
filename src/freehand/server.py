@@ -32,13 +32,14 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import zlib
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from freehand import (__version__, attachments, connections, export, mcp, modelicons, session, session_search,
-                      snapshots, ui, usercommands, workbench)
+                      snapshots, subagents, ui, usercommands, workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, osutil, providers
@@ -50,7 +51,11 @@ TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=u
 # every file of the page, by the address it is asked for at, read once: the page a server hands out is the one it
 # was started with, so an update on disk does not pair a new page with the old API until the server restarts
 STATIC = {"/" + ("" if p.name == "index.html" else p.name): (p.read_bytes(), TYPES[p.suffix])
-          for p in sorted(WEB.iterdir()) if p.suffix in TYPES}
+          for p in sorted(WEB.iterdir()) if p.suffix in TYPES and not p.name.startswith("locale-")}
+# Snapshot these too, but keep only the compressed bytes for languages most sessions will never ask for.
+LANGUAGE_PACKS = {"/" + p.name: zlib.compress(p.read_bytes(), 1) for p in WEB.glob("locale-*.js")}
+
+
 def themed(page: bytes) -> bytes:
     """The page with the chosen theme already on it: the opening animation and the first paint come before the
     script that asks for the settings, and would otherwise be in the system's colours."""
@@ -318,6 +323,7 @@ class Hub:
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
+        self.subagents = subagents.SubagentHost(self.controller, self.controllers, web=True)
         self.workbench = workbench.Workbench(self)
         self.html_previews = HTMLPreviews()
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
@@ -392,7 +398,13 @@ class Hub:
                 d = session.sessions_dir() / sid
                 if "/" in sid or sid in (".", "..") or not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
-                self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd), user_input=True)
+                is_sub = session.subagent_meta(d) is not None
+                self.controllers[sid] = Controller(
+                    d,
+                    Path(session.info(d).get("cwd") or self.cwd),
+                    user_input=not is_sub,
+                    subagents_host=self.subagents,
+                )
             return self.controllers[sid]
 
     def listed_sessions(self, include: Callable[[dict[str, Any]], bool] | None = None) -> list[dict[str, Any]]:
@@ -457,7 +469,11 @@ class Hub:
                 "branch": (s.get("worktree") or {}).get("branch") or "",
                 "calls": s.get("turns", 0), "busy": bool(c and (c.busy or c.elsewhere)),
                 "question_count": sum(len(q["questions"]) for q in c.questions.snapshot()) if c else 0,
-                "pinned": bool(s.get("pinned")), "archived": bool(s.get("archived"))}
+                "pinned": bool(s.get("pinned")), "archived": bool(s.get("archived")),
+                "subagent": s.get("subagent"),
+                "subagent_counts": self.subagents.counts(s["id"]),
+                "last_turn": c.last_turn_preview() if c else s.get("last_turn"),
+                "doing": c.doing if c and c.busy else None}
 
     def flag(self, sid: str, name: str, on: bool) -> None:
         """Pin a session to the top of its project, or archive it out of the list (search still finds it). Kept in
@@ -576,6 +592,12 @@ class Hub:
                   if s.get("interactive") and s.get("pinned") and not s.get("archived")
                   and (session.project_path(s) is None or session.project_path(s) in names)]
         total, projects = len(projects), projects[:max(limit, 1)]
+        # A long turn can fall off the first page. Keep its activity visible through completion without sending
+        # the entire history on every poll. Pinned sessions are already included across all pages.
+        listed = {r["id"] for group in [no_project, *projects] for r in group["sessions"]}
+        activity = [self.row(s) for s in found if s["id"] in self.controllers and s["id"] not in listed
+                    and not s.get("pinned") and not s.get("archived")
+                    and (session.project_path(s) is None or session.project_path(s) in names)]
         rows = next((p["sessions"] for p in projects if p["path"] == str(cwd)), []) if cwd else no_project["sessions"]
         settings = session.load_settings()
         fresh = session.new_config(cwd or self.cwd, interactive=True)
@@ -593,7 +615,7 @@ class Hub:
                 # An open conversation can still use a different connection from the new-session default.
                 "connection_names": {cid: profile["name"] for cid, profile in settings.get("connections", {}).items()
                                      if isinstance(profile, dict) and isinstance(profile.get("name"), str)},
-                "projects": projects, "projects_total": total, "pinned": pinned,
+                "projects": projects, "projects_total": total, "pinned": pinned, "activity": activity,
                 "project_name": names.get(str(cwd)),
                 "sidebar_limits": sidebar_limits(settings.get("web_sidebar_limits")),
                 "trust": session.trust(cwd, project) if cwd else None, "project": project,
@@ -904,7 +926,8 @@ class Hub:
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
-            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]), user_input=True)
+            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]), user_input=True,
+                                                  subagents_host=self.subagents)
             return self.controllers[d.name]
 
 
@@ -1005,13 +1028,16 @@ class Handler(BaseHTTPRequestHandler):
                                                     "Content-Security-Policy": "sandbox; default-src 'none'; "
                                                                                "style-src 'unsafe-inline'"})
             return
-        if url.path in STATIC:
+        if url.path in STATIC or url.path in LANGUAGE_PACKS:
             if url.path == "/" and "token" in query:
                 ok = hmac.compare_digest(query["token"].encode(), self.hub.token.encode())
                 if not ok:
                     self.reply(403, b"This link is not valid for the running server.\n", "text/plain; charset=utf-8")
                     return
-            data, kind = STATIC[url.path]
+            if url.path in LANGUAGE_PACKS:
+                data, kind = zlib.decompress(LANGUAGE_PACKS[url.path]), TYPES[".js"]
+            else:
+                data, kind = STATIC[url.path]
             if url.path == "/":
                 data = themed(data)
             self.reply(200, data, kind, {
@@ -1199,6 +1225,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json(preview)
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "context":
             self.json(hub.controller(parts[2]).context())
+        elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "subagents":
+            hub.controller(parts[2])  # validate session id exists
+            self.json(hub.subagents.tree(parts[2]))
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "export":
             c = hub.controller(parts[2])
             md = query.get("format") == "md"
@@ -1520,6 +1549,20 @@ class Handler(BaseHTTPRequestHandler):
                 session.set_title(c.dir, " ".join(str(data.get("title") or "").split())[:200])
                 c.emit({"type": "title", "title": c.state().get("title") or ""})   # the other tabs
                 return {"state": c.state()}
+        if len(parts) == 5 and parts[:2] == ["api", "sessions"] and parts[3:] == ["subagents", "stop"]:
+            c = hub.controller(parts[2])
+            target_id = str(data.get("id") or "").strip()
+            include_descendants = data.get("include_descendants", True) is not False
+            try:
+                if target_id:
+                    return hub.subagents.stop(c.dir, target_id, include_descendants=include_descendants,
+                                              allow_self=True)
+                stopped: list[str] = []
+                for cid in session.subagent_ids(c.dir):
+                    stopped.extend(hub.subagents.stop(c.dir, cid, include_descendants=include_descendants)["stopped"])
+                return {"stopped": stopped, "id": c.dir.name}
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
         raise ApiError(404, "Not found.")
 
 

@@ -50,6 +50,7 @@ const ICONS = {
   wrap: "M4 6h16M4 12h12.5a3 3 0 0 1 0 6H13M15 16l-2 2 2 2M4 18h5",
   checkCircle: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM8.5 12.5l2.5 2.5 4.5-5",
   alert: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7.5v5.5M12 16.5h.01",
+  agents: "M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5",
 };
 const icon = (name) => {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -405,12 +406,13 @@ async function copy(text, said = "copied", button = null) {
 
 const tokens = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(n >= 1e5 ? 0 : 1)}K`
   : String(n || 0);
-const formatUsd = (n, approx = false) => {
+const formatUsd = (n, approx = false, partial = false) => {
   if (n == null || Number.isNaN(n)) return "";
-  if (n > 0 && n < 0.01) return "<$0.01";
-  return `${approx ? "≈" : ""}$${Number(n).toLocaleString(undefined, {
+  const prefix = approx ? "≈" : "", suffix = partial ? "+" : "";
+  if (n > 0 && n < 0.01) return `${prefix}<$0.01${suffix}`;
+  return `${prefix}$${Number(n).toLocaleString(undefined, {
     minimumFractionDigits: 2, maximumFractionDigits: 2,
-  })}`;
+  })}${suffix}`;
 };
 const short = (path) => path === null ? "No project" : view.overview && path.startsWith(view.overview.home)
   ? "~" + path.slice(view.overview.home.length) : path;
@@ -426,7 +428,7 @@ const when = (ts) => {
   const s = Math.max(Date.now() / 1000 - ts, 0);
   return s < 60 ? "now" : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h`
     : s < 7 * 86400 ? `${Math.floor(s / 86400)}d`
-      : new Date(ts * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      : new Date(ts * 1000).toLocaleDateString(freehandI18n.dateLocale(), { month: "short", day: "numeric" });
 };
 // Paths come from the server, not the browser's OS. A backslash in a POSIX filename is literal.
 const windowsPath = (path) => /^(?:[a-z]:[\\/]|\\\\)/i.test(path);
@@ -984,6 +986,7 @@ function liveLabel() {
 }
 
 function addTool(name, args) {
+  if (window.freehandSubagents?.isTool(name)) return window.freehandSubagents.buildTool(name, args);
   const box = step("tool", "running");
   const run = box.parentNode;
   if (!run.classList.contains("cmds")) {
@@ -1037,6 +1040,7 @@ function addTool(name, args) {
 }
 
 function endTool(tool, data) {
+  if (tool.subagentTool && window.freehandSubagents) return window.freehandSubagents.finishTool(tool, data);
   tool.box.classList.remove("running");
   const stopped = data.status === "stopped";
   tool.box.classList.toggle("stopped", stopped);
@@ -1929,8 +1933,8 @@ function sayNode(text, cls = "say", turn) {
 function clockTime(ms) {
   const d = new Date(ms);
   const options = { hour: "2-digit", minute: "2-digit" };
-  return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString([], options)
-    : d.toLocaleString([], { month: "short", day: "numeric", ...options });
+  return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString(freehandI18n.dateLocale(), options)
+    : d.toLocaleString(freehandI18n.dateLocale(), { month: "short", day: "numeric", ...options });
 }
 
 // Under a turn's answer: copy it, branch the conversation from here into a new chat, and when the turn ended.
@@ -1951,7 +1955,7 @@ function answerFoot(node, n, ended) {
   if (ended > 0) {
     const time = el("time", "", clockTime(ended));
     time.dateTime = new Date(ended).toISOString();
-    time.title = new Date(ended).toLocaleString();
+    time.title = new Date(ended).toLocaleString(freehandI18n.dateLocale());
     foot.append(time);
   }
   node.append(foot);
@@ -2025,7 +2029,11 @@ function showEvent(ev) {
       if (!ev.state?.retry) clearRetry();
       if (ev.state?.retry && atWork(ev.state)) retryState(ev.state.retry);
       if (ev.state?.transport_notice && atWork(ev.state)) transportNotice(ev.state.transport_notice);
-      if (ev.type === "idle") { pollOverview(true); refreshChanged(); }
+      if (ev.type === "idle") {
+        pollOverview(true);
+        refreshChanged();
+        window.freehandSubagents?.onEvent(ev);
+      }
       if (ev.problem) notice(ev.problem);           // a model chosen mid-turn that could not be set
       break;
     case "user":
@@ -2149,6 +2157,17 @@ function showEvent(ev) {
       }
       break;
     case "tool_start":
+      if (ev.usage && view.state && !view.replaying) {
+        view.state = {
+          ...view.state,
+          usage: ev.usage,
+          context_tokens: ev.usage.self?.context_tokens ?? view.state.context_tokens,
+          context_cached_tokens: ev.usage.self?.context_cached_tokens ?? view.state.context_cached_tokens,
+          context_window: ev.usage.self?.context_window ?? view.state.context_window,
+          model_calls: ev.usage.self?.model_calls ?? view.state.model_calls,
+        };
+        drawContextMeter();
+      }
       view.callNodes = new Set();
       closeBlocks();
       view.tool = addTool(ev.name, ev.args);
@@ -2253,6 +2272,9 @@ function showEvent(ev) {
     case "flags":                                     // pinned or archived in another tab
       setState(ev.state);
       break;
+    case "subagents_changed":
+      if (!view.replaying) window.freehandSubagents?.onEvent(ev);
+      break;
     case "interrupt":
       closeBlocks();
       endGroup();
@@ -2306,7 +2328,7 @@ function showEvent(ev) {
         if (failed) {                                   // the mark alone is red: a paragraph of red is hard to read
           const mark = el("span", "mark");
           mark.append(icon("alert"));
-          receipt.append(mark, withLinks(el("span", "said"), text));
+          receipt.append(mark, withLinks(el("span", ev.summary ? "said" : "said builtin"), text));
         } else withLinks(receipt, text);
         if (ev.status === "error" && Number.isSafeInteger(ev.turn)) {
           const again = el("button", "again", "Try again");
@@ -3320,7 +3342,7 @@ function setState(state) {
   // Opening a different conversation already redraws the list with its selection.
   if (previous && state && state.id === view.session && busy !== atWork(previous) && view.overview) drawSessions();
   if (!$("title").isContentEditable) {                // being renamed: what the person types stays
-    $("title").textContent = state?.title || (document.documentElement.lang === "zh-CN" ? "新建会话" : "New conversation");
+    $("title").textContent = state?.title || window.freehandI18n.translate("New conversation");
   }
   $("title").classList.toggle("archived", Boolean(state && state.archived));
   drawTitle();
@@ -3336,6 +3358,7 @@ function setState(state) {
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
   if (!state) { setChanges(null); hint(); return; }
   hint();
+  if (view.drawer === "context") refreshContextDrawer();
 }
 
 function projectName(path) {
@@ -3350,9 +3373,12 @@ function projectMatches(p, q) {
 
 function drawProjectName() {
   const state = view.state, crumb = $("crumb");
-  crumb.classList.toggle("raw", Boolean(state && state.project !== null));
-  crumb.textContent = state ? (state.project === null ? "No project" : projectName(state.project || state.cwd)) : "";
-  crumb.title = state?.cwd || "";
+  if (!state?.ancestors?.length) {
+    crumb.classList.toggle("raw", Boolean(state && state.project !== null));
+    crumb.textContent = state ? (state.project === null ? "No project" : projectName(state.project || state.cwd)) : "";
+    crumb.title = state?.cwd || "";
+  }
+  window.freehandSubagents?.drawHeader();
   const label = !view.session && log.querySelector(".welcome .where b");
   if (label && place()) label.textContent = projectName(place());
 }
@@ -3521,27 +3547,109 @@ async function drawService(name, fresh = false) {
   } catch { /* the name stays; a ring that cannot be read is not drawn */ } finally { serviceLimits.asking = false; }
 }
 
+const formatCost = (u, { showZero = false } = {}) => {
+  if (!u) return "";
+  if (u.cost_known === false && !u.any_priced) return "";
+  const v = Number(u.cost_usd || 0);
+  if (!showZero && !u.any_priced && !v) return "";
+  const prefix = (u.plan || u.cost_approx) ? "≈" : "";
+  const suffix = u.cost_known === false ? "+" : "";
+  if (v > 0 && v < 0.01) return `${prefix}$${v.toFixed(4)}${suffix}`;
+  return `${prefix}$${v.toFixed(2)}${suffix}`;
+};
+
+const sessionUsage = (st) => {
+  if (!st) return null;
+  if (st.usage && st.usage.self && st.usage.total) return st.usage;
+  const flat = st.usage && typeof st.usage === "object" ? st.usage : {};
+  const own = {
+    input_tokens: flat.input_tokens || st.input_tokens || 0,
+    cached_tokens: flat.cached_tokens || st.cached_tokens || 0,
+    cache_write_tokens: flat.cache_write_tokens || 0,
+    output_tokens: flat.output_tokens || st.output_tokens || 0,
+    reasoning_tokens: flat.reasoning_tokens || st.reasoning_tokens || 0,
+    context_tokens: st.context_tokens || 0,
+    context_cached_tokens: st.context_cached_tokens || 0,
+    context_cache_write_tokens: 0,
+    context_window: st.context_window || null,
+    cost_usd: flat.cost_usd ?? 0,
+    cost_known: flat.cost_known !== undefined ? flat.cost_known : Boolean(st.cost),
+    any_priced: flat.cost_usd != null || Boolean(st.cost),
+    plan: Boolean(flat.cost_approx) || String(st.cost || "").startsWith("≈"),
+    cost_approx: Boolean(flat.cost_approx) || String(st.cost || "").startsWith("≈"),
+    cost_breakdown_known: flat.cache_cost_usd != null ? true : null,
+    cache_cost_usd: flat.cache_cost_usd ?? null,
+    cache_read_cost_usd: flat.cache_read_cost_usd ?? null,
+    cache_write_cost_usd: flat.cache_write_cost_usd ?? null,
+    input_cost_usd: flat.input_cost_usd ?? null,
+    output_cost_usd: flat.output_cost_usd ?? null,
+    cache_keepalives: flat.cache_keepalives || 0,
+    cache_keepalive_cost_usd: flat.cache_keepalive_cost_usd || 0,
+    model_calls: st.model_calls || 0,
+  };
+  return {
+    self: own,
+    subagents: {
+      input_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, output_tokens: 0, reasoning_tokens: 0,
+      context_tokens: 0, context_cached_tokens: 0, context_cache_write_tokens: 0,
+      context_window: null, cost_usd: 0, cost_known: true,
+      any_priced: false, plan: false, cost_approx: false, cost_breakdown_known: null,
+      cache_cost_usd: null, cache_read_cost_usd: null, cache_write_cost_usd: null,
+      input_cost_usd: null, output_cost_usd: null, cache_keepalives: 0, cache_keepalive_cost_usd: 0,
+      model_calls: 0, count: 0, running: 0,
+    },
+    total: own,
+  };
+};
+
+let contextScope = recall("freehand.contextScope", "total");
+let contextRefreshTimer = 0;
+
+function refreshContextDrawer() {
+  if (view.drawer !== "context" || !view.session) return;
+  clearTimeout(contextRefreshTimer);
+  contextRefreshTimer = setTimeout(() => {
+    if (view.drawer === "context" && view.session) void showContext({ silent: true });
+  }, 150);
+}
+
 function contextMetrics(st) {
-  const u = st?.usage || {};
-  const ctxTokens = st?.context_tokens || 0, ctxWindow = st?.context_window || 0;
+  const usage = sessionUsage(st);
+  const selfU = usage?.self || {};
+  const subU = usage?.subagents || { count: 0, running: 0 };
+  const totU = usage?.total || selfU;
+  const hasSubs = (subU.count || 0) > 0;
+  const u = (hasSubs && contextScope === "self") ? selfU : totU;
+  const ctxTokens = selfU.context_tokens || st?.context_tokens || 0;
+  const ctxCached = Math.min(selfU.context_cached_tokens ?? st?.context_cached_tokens ?? 0, ctxTokens);
+  const ctxFresh = Math.max(ctxTokens - ctxCached, 0);
+  const ctxWindow = selfU.context_window || st?.context_window || 0;
   const share = st?.context_share != null ? st.context_share
     : (ctxWindow && ctxTokens ? Math.min(1, ctxTokens / ctxWindow) : 0);
   const pct = ctxWindow ? Math.round(share * 100) : null;
-  const level = share >= 0.9 ? "high" : share >= 0.75 ? "warn" : "";
+  const cachedOfCtxPct = ctxTokens > 0 ? Math.round(100 * ctxCached / ctxTokens) : 0;
+  const barTone = pct !== null && pct >= 85 ? " full" : pct !== null && pct >= 65 ? " high" : "";
+  const barDenom = ctxWindow || ctxTokens;
+  const cachedBarPct = barDenom > 0 ? Math.min(100, (ctxCached / barDenom) * 100) : 0;
+  const freshBarPct = barDenom > 0 ? Math.min(100 - cachedBarPct, (ctxFresh / barDenom) * 100) : 0;
   const inp = u.input_tokens || 0, cached = u.cached_tokens || 0, written = u.cache_write_tokens || 0;
   const out = u.output_tokens || 0, plain = Math.max(inp - cached - written, 0);
-  const approx = Boolean(u.cost_approx), costKnown = u.cost_known !== false;
-  const totalCost = u.cost_usd != null ? formatUsd(u.cost_usd, approx) : (st?.cost || "");
-  const cacheCost = u.cache_cost_usd != null ? formatUsd(u.cache_cost_usd, approx) : "";
-  const readCost = u.cache_read_cost_usd != null ? formatUsd(u.cache_read_cost_usd, approx) : "";
-  const writeCost = u.cache_write_cost_usd != null ? formatUsd(u.cache_write_cost_usd, approx) : "";
-  const inputCost = u.input_cost_usd != null ? formatUsd(u.input_cost_usd, approx) : "";
-  const outputCost = u.output_cost_usd != null ? formatUsd(u.output_cost_usd, approx) : "";
+  const approx = Boolean(u.cost_approx || u.plan), costKnown = u.cost_known !== false;
+  const anyPriced = Boolean(u.any_priced), partial = !costKnown && anyPriced;
+  const totalCost = (!costKnown && !anyPriced) ? ""
+    : (anyPriced || u.cost_usd > 0) ? formatUsd(u.cost_usd, approx, partial) : (st?.cost || "");
+  const cacheCost = u.cache_cost_usd != null ? formatUsd(u.cache_cost_usd, approx, partial) : "";
+  const readCost = u.cache_read_cost_usd != null ? formatUsd(u.cache_read_cost_usd, approx, partial) : "";
+  const writeCost = u.cache_write_cost_usd != null ? formatUsd(u.cache_write_cost_usd, approx, partial) : "";
+  const inputCost = u.input_cost_usd != null ? formatUsd(u.input_cost_usd, approx, partial) : "";
+  const outputCost = u.output_cost_usd != null ? formatUsd(u.output_cost_usd, approx, partial) : "";
   const keepalives = u.cache_keepalives || 0;
-  const keepaliveCost = keepalives > 0 && costKnown ? formatUsd(u.cache_keepalive_cost_usd || 0, approx) : "";
+  const keepaliveCost = keepalives > 0 && (costKnown || anyPriced)
+    ? formatUsd(u.cache_keepalive_cost_usd || 0, approx, partial) : "";
   const cachePct = inp > 0 && cached > 0 ? Math.round(100 * cached / inp) : null;
   return {
-    u, ctxTokens, ctxWindow, share, pct, level, inp, cached, written, out, plain, approx, costKnown,
+    u, selfU, subU, totU, hasSubs, ctxTokens, ctxCached, ctxFresh, ctxWindow, share, pct, cachedOfCtxPct,
+    barTone, cachedBarPct, freshBarPct, inp, cached, written, out, plain, approx, costKnown, anyPriced, partial,
     totalCost, cacheCost, readCost, writeCost, inputCost, outputCost, keepalives, keepaliveCost, cachePct,
   };
 }
@@ -3554,11 +3662,23 @@ function buildContextSummary(st) {
     : `${tokens(m.ctxTokens)} tokens`;
   head.append(el("span", "ctx-label", "Context"), el("span", "ctx-value", ctxVal));
   box.append(head);
-  if (m.ctxWindow) {
-    const bar = el("div", "ctx-bar"), fill = el("span", `ctx-bar-fill ${m.level}`.trim());
-    fill.style.width = `${Math.min(100, m.share * 100).toFixed(1)}%`;
-    bar.append(fill);
+  if (m.ctxWindow || m.ctxTokens > 0) {
+    const bar = el("div", "ctx-bar" + m.barTone);
+    const segC = el("i", "cached"), segF = el("i", "fresh");
+    segC.style.width = `${m.cachedBarPct.toFixed(2)}%`;
+    segF.style.width = `${m.freshBarPct.toFixed(2)}%`;
+    bar.append(segC, segF);
     box.append(bar);
+    const legend = el("div", "ctx-legend");
+    const addLegend = (cls, text) => {
+      const item = el("span");
+      item.append(el("i", `ctx-swatch ${cls}`), text);
+      legend.append(item);
+    };
+    if (m.ctxCached > 0) addLegend("cached", `Cached ${tokens(m.ctxCached)} (${m.cachedOfCtxPct}%)`);
+    if (m.ctxFresh > 0 || !m.ctxCached) addLegend(`fresh${m.barTone}`, `Uncached ${tokens(m.ctxFresh)}`);
+    if (m.ctxWindow > m.ctxTokens) addLegend("free", `Free ${tokens(m.ctxWindow - m.ctxTokens)}`);
+    box.append(legend);
   }
   const rows = el("div", "ctx-rows");
   const row = (label, value, cls = "", meta = "") => {
@@ -3568,7 +3688,7 @@ function buildContextSummary(st) {
     r.append(left, el("span", "ctx-v", value));
     rows.append(r);
   };
-  if (m.inp > 0 || m.totalCost) {
+  if (m.inp > 0 || m.totalCost || m.hasSubs) {
     if (m.totalCost) row("Total cost", m.totalCost, "primary");
     if (m.cacheCost) {
       row("Caching cost", m.cacheCost, "primary", m.cachePct != null ? `${m.cachePct}% cached` : "");
@@ -3592,9 +3712,27 @@ function buildContextSummary(st) {
     if (m.out > 0 || (m.u.output_cost_usd || 0) > 0) {
       row("Output", m.outputCost ? `${tokens(m.out)} · ${m.outputCost}` : tokens(m.out));
     }
+    if (m.hasSubs) {
+      rows.append(el("div", "ctx-rule"));
+      const selfCost = formatCost(m.selfU, { showZero: m.selfU.any_priced }) || st.cost || "—";
+      const selfTok = `${tokens(m.selfU.input_tokens)} in · ${tokens(m.selfU.output_tokens)} out`;
+      row("This session", `${selfTok}${selfCost !== "—" ? ` · ${selfCost}` : ""}`, "detail");
+      const subCost = formatCost(m.subU, { showZero: m.subU.any_priced })
+        || (m.subU.cost_known === false ? "unpriced" : "—");
+      const subTok = `${tokens(m.subU.input_tokens)} in · ${tokens(m.subU.output_tokens)} out`;
+      row(`Subagents (${m.subU.count})`, `${subTok}${subCost !== "—" ? ` · ${subCost}` : ""}`, "detail");
+      const totCost = formatCost(m.totU, { showZero: m.totU.any_priced }) || "—";
+      const totTok = `${tokens(m.totU.input_tokens)} in · ${tokens(m.totU.output_tokens)} out`;
+      row("Combined total", `${totTok}${totCost !== "—" ? ` · ${totCost}` : ""}`);
+    }
     box.append(rows);
-    if (!m.costKnown && m.inp > 0) box.append(el("div", "ctx-note", "Pricing unavailable for this model"));
-    else if (m.approx && m.totalCost) box.append(el("div", "ctx-note", "Estimated at API prices"));
+    if (!m.costKnown && !m.anyPriced && m.inp > 0) {
+      box.append(el("div", "ctx-note", "Pricing unavailable for this model"));
+    } else if (m.partial) {
+      box.append(el("div", "ctx-note", "Partial (unpriced model included)"));
+    } else if (m.approx && m.totalCost) {
+      box.append(el("div", "ctx-note", "Estimated at API prices"));
+    }
   } else {
     box.append(el("div", "ctx-note", "No usage in this conversation yet"));
   }
@@ -3612,18 +3750,22 @@ function drawContextMeter() {
   }
   chip.hidden = false;
   const m = contextMetrics(st);
-  const sig = JSON.stringify([m.ctxTokens, m.ctxWindow, m.pct, m.level, m.cacheCost, m.cachePct, m.totalCost,
-    m.readCost, m.writeCost, m.costKnown, m.approx]);
+  const sig = JSON.stringify([m.ctxTokens, m.ctxCached, m.ctxWindow, m.pct, m.barTone, m.cacheCost, m.cachePct,
+    m.totalCost, m.readCost, m.writeCost, m.costKnown, m.anyPriced, m.approx, m.subU.count, m.subU.running,
+    contextScope]);
   if (chip.dataset.drawn !== sig) {
     chip.dataset.drawn = sig;
-    const ring = el("span", `context-ring ${m.level}`.trim());
-    ring.style.setProperty("--used", String(m.pct ?? 0));
-    ring.setAttribute("aria-hidden", "true");
+    const bar = el("span", "meter-bar" + m.barTone);
+    const segC = el("i", "cached"), segF = el("i", "fresh");
+    segC.style.setProperty("--cached", m.cachedBarPct.toFixed(2));
+    segF.style.setProperty("--fresh", m.freshBarPct.toFixed(2));
+    bar.append(segC, segF);
+    bar.setAttribute("aria-hidden", "true");
     const ctxSpan = el("span", "ctx-tokens");
     if (m.ctxWindow) ctxSpan.append(tokens(m.ctxTokens), el("span", "ctx-window", ` / ${tokens(m.ctxWindow)}`));
     else if (m.ctxTokens > 0) ctxSpan.textContent = `${tokens(m.ctxTokens)} tok`;
     else ctxSpan.textContent = "Context";
-    const parts = [ring, ctxSpan];
+    const parts = [bar, ctxSpan];
     if (m.cacheCost) {
       const sep = el("span", "ctx-sep ctx-sep-cache", "·");
       sep.setAttribute("aria-hidden", "true");
@@ -3638,6 +3780,10 @@ function drawContextMeter() {
       sep.setAttribute("aria-hidden", "true");
       parts.push(sep, el("span", "ctx-total", m.totalCost));
     }
+    if (m.hasSubs) {
+      const subTag = m.subU.running > 0 ? `+${m.subU.running}/${m.subU.count} sub` : `+${m.subU.count} sub`;
+      parts.push(el("span", "meter-sub", subTag));
+    }
     chip.replaceChildren(...parts);
     const tip = [
       m.ctxWindow ? `Context: ${tokens(m.ctxTokens)} / ${tokens(m.ctxWindow)} tokens (${m.pct}%)`
@@ -3646,6 +3792,7 @@ function drawContextMeter() {
         + (m.cachePct != null ? ` (${m.cachePct}% cached)` : "")
         : (m.cachePct != null ? `${m.cachePct}% cached` : ""),
       m.totalCost ? `Total cost: ${m.totalCost}` : "",
+      m.hasSubs ? `Subagents: ${m.subU.count}` : "",
       "Context and pricing",
     ].filter(Boolean).join("\n");
     chip.title = tip;
@@ -3790,10 +3937,14 @@ function sessionGroups(data) {
   return [...(data?.no_project ? [data.no_project] : []), ...(data?.projects || [])];
 }
 
+function activityRows(data) {
+  return [...sessionGroups(data).flatMap((g) => g.sessions), ...(data?.pinned || []), ...(data?.activity || [])];
+}
+
 // Sessions that worked when the sidebar was last drawn and do not now: finished, here or elsewhere. The open one
 // says so itself (its turn_end); the others, with notifications on, through the system.
 function noticeFinished(data) {
-  const rows = sessionGroups(data).flatMap((p) => p.sessions);
+  const rows = activityRows(data);
   const busy = new Set(rows.filter((r) => r.busy).map((r) => r.id));
   const before = view.busyIds;
   view.busyIds = busy;
@@ -3845,7 +3996,7 @@ const liveRow = (s) => s.id === view.session && view.state?.id === s.id;
 const rowBusy = (s) => liveRow(s) ? atWork(view.state) : s.busy;
 
 function sessionTime(s) {
-  if (!rowBusy(s)) return when(s.updated);
+  if (!rowBusy(s)) return when(s.asked || s.updated);
   // Tool updates are not new turns. Either the stream or the saved request can have the newer start.
   const since = liveRow(s) ? view.state.since : null;
   return when(Math.max(since || 0, s.asked || 0) || s.updated);
@@ -3857,13 +4008,6 @@ const unreadRow = (s) => !rowBusy(s) && s.id in seen && !readingSession(s.id)
 // Something left in a session's input, kept in this browser (the server does not know of it)
 function hasDraft(id) {
   return Boolean((drafts[id] || "").trim() || draftImages[id]?.length || draftFiles[id]?.length);
-}
-
-// Status takes precedence over recency, so a finished or reviewed session cannot split the working ones.
-// Within each status, keep pinned sessions first and otherwise retain the server's order.
-function orderSessions(sessions) {
-  const rank = (s) => rowBusy(s) ? 0 : unreadRow(s) ? 1 : hasDraft(s.id) ? 2 : 3;
-  return [...sessions].sort((a, b) => rank(a) - rank(b) || Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
 }
 
 function sessionRow(s, meta = sessionTime(s), project = false) {
@@ -3904,7 +4048,7 @@ function sessionRow(s, meta = sessionTime(s), project = false) {
     event.stopPropagation();
     popMenu(more, sessionMenu(s.id, s.title, s, more));
   });
-  const name = el("span", "name", s.title || "(no title)");
+  const name = el("span", s.title ? "name raw" : "name", s.title || "(no title)");
   if (s.pinned) {
     const pin = icon("pin");
     pin.setAttribute("aria-label", "pinned");
@@ -3944,7 +4088,7 @@ function sessionRow(s, meta = sessionTime(s), project = false) {
       if (next) next.focus(); else if (event.key === "ArrowUp" && !find.parentNode.hidden) find.focus();
     }
   });
-  return row;
+  return window.freehandSubagents?.decorateSidebarRow ? window.freehandSubagents.decorateSidebarRow(row, s) : row;
 }
 
 // When the rows are out of sight, working takes priority over finished but unread.
@@ -4067,7 +4211,7 @@ function recent(items, kind, selected) {
 
 function appendSessions(box, group) {
   const kind = group.path === null ? "conversations" : "sessions";
-  const rows = recent(orderSessions(group.sessions), kind, (s) => s.id === view.session);
+  const rows = recent(group.sessions, kind, (s) => s.id === view.session);
   for (const s of rows) box.append(sessionRow(s));
   if (!rows.length) box.append(el("div", "none", group.archived ? `Only archived ${kind}` : `No ${kind} yet`));
   if (group.count > rows.length) box.append(viewAll(kind, group));
@@ -4249,13 +4393,17 @@ function drawSessionLists() {
         || projectMatches(p, q)).map((s) => [s, p.name])).sort((a, b) => b[0].asked - a[0].asked);
     for (const [s, name] of hits) {
       const row = results.appendChild(sessionRow(s, name, true));
-      if (s.line) { row.classList.add("hit"); row.querySelector(".name").after(hitLine(s.line, q, 12)); }
+      const target = row.matches?.(".row") ? row : row.querySelector(".row");
+      if (s.line && target) {
+        target.classList.add("hit");
+        target.querySelector(".name")?.after(hitLine(s.line, q, 12));
+      }
     }
     if (!hits.length && !named.length) results.append(el("div", "empty", found ? "No session matches." : "Searching…"));
     drawActivity();
     return;
   }
-  for (const s of orderSessions(pinned)) pinnedList.append(sessionRow(s, s.project, true));
+  for (const s of pinned) pinnedList.append(sessionRow(s, s.project, true));
   if (!none) appendSessions(conversations, loose);
   drawConversationDot();
   const shown = recent(projects, "projects", (p) => p.path === place());
@@ -4337,7 +4485,7 @@ function setupSection(id) {
 function drawActivity() {
   const counted = new Set();
   let running = 0, unread = 0;
-  for (const s of [...sessionGroups(view.overview).flatMap((g) => g.sessions), ...(view.overview?.pinned || [])]) {
+  for (const s of activityRows(view.overview)) {
     if (counted.has(s.id)) continue;
     counted.add(s.id);
     if (rowBusy(s)) running++;
@@ -4823,6 +4971,7 @@ function drawOpening(data, opened = false) {
   setState(null);
   drawHistory(data.history, atWork(data.state), data.older, data.previews);
   setState(data.state);
+  if (typeof window !== "undefined") window.freehandSubagents?.onSessionOpened(data);
   if (data.returned?.length) restoreFollowups(data.returned, opened);
   view.replyTurn = data.said_turn;
   if (data.said) show({ type: "text", delta: data.said, buffered: true });
@@ -5139,10 +5288,11 @@ function drawThumbs() {
   view.files.forEach((file, i) => {
     if (file.path) { box.append(localFileCard(file, i)); return; }
     const chip = el("span", "file");
-    chip.title = `${file.name} · ${file.text.length.toLocaleString()} characters, sent with the message`;
+    chip.dataset.characters = file.text.length;
+    chip.title = fileTip(file.name, file.text.length);
     const type = el("span", "attachment-type");
     type.innerHTML = fileIcon(file.name);
-    chip.append(type, el("span", "", file.name),
+    chip.append(type, el("span", "file-name", file.name),
                 el("small", "sub", `Contents · ${file.size ? fileSize(file.size) : file.text.length + " chars"}`));
     const remove = el("button", "icon");
     remove.type = "button";
@@ -5182,8 +5332,15 @@ function drawThumbs() {
   });
   for (const read of attachmentReads.filter((r) => r.key === draftKey())) {
     const chip = el("span", "file" + (read.error ? " bad" : " reading"));
-    chip.title = read.name + (read.error ? " · " + read.error : "");
-    chip.append(el("span", "", read.name), el("small", "", read.error || "Reading contents…"));
+    chip.append(el("span", "file-name", read.name), el("small"));
+    function describeRead() {
+      const error = read.limit ? freehandI18n.tr("Too large · limit $1", fileSize(read.limit))
+        : read.error && freehandI18n.translate(read.error);
+      chip.title = read.name + (error ? " · " + error : "");
+      chip.querySelector("small").textContent = error || freehandI18n.translate("Reading contents…");
+    }
+    describeRead();
+    chip.describeRead = describeRead;
     const remove = el("button", "icon");
     remove.type = "button";
     remove.title = "Remove";
@@ -5198,6 +5355,24 @@ function drawThumbs() {
     box.append(chip);
   }
 }
+
+function fileTip(name, count) {
+  return freehandI18n.tr(count === 1 ? "$1 · $2 character, sent with the message"
+    : "$1 · $2 characters, sent with the message", name, count.toLocaleString(document.documentElement.lang));
+}
+
+addEventListener("freehand-language", () => {
+  if (view.overview) drawSessions();
+  for (const time of log.querySelectorAll(".foot time[datetime]")) {
+    const date = new Date(time.dateTime);
+    time.textContent = clockTime(date.getTime());
+    time.title = date.toLocaleString(freehandI18n.dateLocale());
+  }
+  for (const chip of document.querySelectorAll("#thumbs .file")) {
+    if (!chip.hasAttribute("data-characters")) { chip.describeRead?.(); continue; }
+    chip.title = fileTip(chip.querySelector(".file-name").textContent, Number(chip.dataset.characters));
+  }
+});
 
 // Local file cards keep paths out of the editable message. Only the path goes to the model, not the thumbnail;
 // images and text keep their existing content-attachment behavior. Shift-drop explicitly inserts editable paths.
@@ -5352,7 +5527,7 @@ function attach(files, asPaths = false) {
     const read = { key, name: file.name || "image", image };
     attachmentReads.push(read);
     const limit = image ? (view.overview?.image_input_max || 20e6) : TEXT_MAX;
-    if (file.size > limit) { read.error = `Too large · limit ${fileSize(limit)}`; continue; }
+    if (file.size > limit) { read.limit = limit; read.error = "Too large · limit $1"; continue; }
     if (image && images.length + pendingAttachments().filter((r) => r.image).length > 8) {
       read.error = "Eight images at most";
       continue;
@@ -6903,12 +7078,182 @@ function pickRewind() {
 const KINDS = { user: ["You", "#3a78ff"], assistant: ["The model", "#7a4dff"], reasoning: ["Thinking", "#d43dd0"],
                 call: ["Commands", "#ff4d8d"], result: ["Output", "#ff8a2a"], note: ["Notes", "#9aa0a8"] };
 
-const showContext = guard(async () => {
-  if (!view.session) { toast("no session yet"); return; }
+const showContext = guard(async ({ silent = false } = {}) => {
+  if (!view.session) { if (!silent) toast("no session yet"); return; }
   const load = sessionLoad;
   const request = ++drawerRequest;
   const data = await api(at("context"));
   if (load !== sessionLoad || request !== drawerRequest) return;
+  if (silent && view.drawer !== "context") return;
+  const scrollTop = view.drawer === "context" ? $("drawer-body").scrollTop : 0;
+
+  if (data.usage && view.state && view.state.id === view.session) {
+    view.state = { ...view.state, usage: data.usage };
+    drawContextMeter();
+  }
+
+  const usage = data.usage || sessionUsage(view.state);
+  const selfU = usage?.self || {};
+  const subU = usage?.subagents || { count: 0 };
+  const totU = usage?.total || selfU;
+  const agents = Array.isArray(usage?.agents) ? usage.agents : [];
+  const hasSubs = (subU.count || 0) > 0;
+
+  const usageBox = el("div", "ctx-usage-box");
+  const renderUsageSummary = () => {
+    usageBox.replaceChildren();
+    const active = (hasSubs && contextScope === "self") ? selfU : totU;
+    if (hasSubs) {
+      const head = el("div", "ctx-panel-head");
+      const seg = el("div", "seg");
+      seg.setAttribute("role", "group");
+      seg.setAttribute("aria-label", "Usage scope");
+      for (const [key, label] of [["total", "Session + subagents"], ["self", "This session only"]]) {
+        const b = el("button", contextScope === key ? "on" : "", label);
+        b.type = "button";
+        b.dataset.scope = key;
+        b.addEventListener("click", () => {
+          contextScope = key;
+          keep("freehand.contextScope", key);
+          renderUsageSummary();
+          drawContextMeter();
+        });
+        seg.append(b);
+      }
+      const subNote = el("span", "ctx-sub-note", subU.running > 0
+        ? `${plural(subU.count, "subagent")} (${subU.running} running)`
+        : plural(subU.count, "subagent"));
+      head.append(seg, subNote);
+      usageBox.append(head);
+    }
+
+    const stats = el("div", "ctx-stats");
+    const stat = (label, value, sub = "") => {
+      const box = el("div", "ctx-stat");
+      box.append(el("span", "", label), el("b", "", value));
+      if (sub) box.append(el("small", "", sub));
+      return box;
+    };
+    const usedCtx = data.tokens || selfU.context_tokens || 0;
+    const cachedCtx = Math.min(selfU.context_cached_tokens || 0, usedCtx);
+    const freshCtx = Math.max(usedCtx - cachedCtx, 0);
+    const ctxShare = data.window && usedCtx ? Math.min(1, usedCtx / data.window) : null;
+    const ctxPctNum = ctxShare !== null ? Math.round(ctxShare * 100) : null;
+    const cachedCtxPct = usedCtx > 0 ? Math.round(100 * cachedCtx / usedCtx) : 0;
+    const ctxPct = [
+      ctxPctNum !== null ? `${ctxPctNum}% of window` : "",
+      cachedCtx > 0 ? `${cachedCtxPct}% cached` : "",
+    ].filter(Boolean).join(" · ");
+    const ctxVal = data.window ? `${tokens(usedCtx)} / ${tokens(data.window)}` : tokens(usedCtx);
+    const costVal = formatCost(active, { showZero: active.any_priced })
+      || (active.cost_known === false ? "Unpriced" : "$0.00");
+    const activeApprox = Boolean(active.cost_approx || active.plan);
+    const activePartial = active.cost_known === false && Boolean(active.any_priced);
+    const cacheCostVal = active.cache_cost_usd != null
+      ? formatUsd(active.cache_cost_usd, activeApprox, activePartial) : "";
+    const costMeta = active.cost_known === false && active.any_priced
+      ? "Partial (unpriced model included)"
+      : active.plan ? "At API prices" : plural(active.model_calls || 0, "model call");
+    const costSub = cacheCostVal ? `cache ${cacheCostVal} · ${costMeta}` : costMeta;
+    const cacheSub = active.input_tokens > 0 && active.cached_tokens > 0
+      ? `${Math.round(100 * active.cached_tokens / active.input_tokens)}% cached` : "";
+    stats.append(
+      stat("Context", ctxVal, ctxPct),
+      stat("Cost", costVal, costSub),
+      stat("Input tokens", tokens(active.input_tokens || 0), cacheSub),
+      stat("Output tokens", tokens(active.output_tokens || 0),
+        active.reasoning_tokens ? `${tokens(active.reasoning_tokens)} reasoning` : ""),
+    );
+    usageBox.append(stats);
+
+    if (data.window || usedCtx > 0) {
+      const denom = data.window || usedCtx;
+      const tone = ctxPctNum !== null && ctxPctNum >= 85 ? " full" : ctxPctNum !== null && ctxPctNum >= 65 ? " high" : "";
+      const cPct = denom > 0 ? Math.min(100, (cachedCtx / denom) * 100) : 0;
+      const fPct = denom > 0 ? Math.min(100 - cPct, (freshCtx / denom) * 100) : 0;
+      const meter = el("div", "ctx-cache-meter");
+      const head = el("div", "ctx-cache-head");
+      const cacheHeadText = cachedCtx > 0 ? `${tokens(cachedCtx)} of ${tokens(usedCtx)} cached (${cachedCtxPct}%)`
+        : usedCtx > 0 ? "0 cached on last call" : "No context yet";
+      head.append(el("b", "", "Context cache"),
+        el("span", "", cacheCostVal ? `${cacheHeadText} · cache ${cacheCostVal}` : cacheHeadText));
+      const bar = el("div", "ctx-cache-bar" + tone);
+      const segC = el("i", "cached");
+      segC.style.width = `${cPct.toFixed(2)}%`;
+      const segF = el("i", "fresh");
+      segF.style.width = `${fPct.toFixed(2)}%`;
+      bar.append(segC, segF);
+      const legend = el("div", "ctx-cache-legend");
+      const addItem = (cls, text) => {
+        const s = el("span");
+        s.append(el("i", cls), text);
+        legend.append(s);
+      };
+      addItem("cached", `Cached ${tokens(cachedCtx)}`);
+      addItem(`fresh${tone}`, `Uncached ${tokens(freshCtx)}`);
+      if (data.window > usedCtx) addItem("free", `Free ${tokens(data.window - usedCtx)}`);
+      meter.append(head, bar, legend);
+      usageBox.append(meter);
+    }
+
+    if (hasSubs) {
+      usageBox.append(el("div", "ctx-section-title", "Usage by agent"));
+      const tbl = el("table", "ctx-agents");
+      const thead = el("thead");
+      const hr = el("tr");
+      for (const [label, num] of [["Agent", false], ["Context", true], ["Tokens", true], ["Cost", true]]) {
+        hr.append(el("th", num ? "num" : "", label));
+      }
+      thead.append(hr);
+      tbl.append(thead);
+      const tbody = el("tbody");
+
+      const addRow = (entry, { isSelf = false, isTotal = false } = {}) => {
+        const tr = el("tr", isTotal ? "ctx-total-row" : "");
+        const nameTd = el("td");
+        if (isTotal) {
+          nameTd.textContent = "Combined total";
+        } else if (isSelf) {
+          const title = view.state?.title || "This session";
+          const label = el("span", "ctx-agent-title", `${title} (this session)`);
+          label.title = `${title} (this session)`;
+          nameTd.append(label);
+        } else {
+          const btn = el("button", "ctx-agent-link");
+          btn.type = "button";
+          btn.style.paddingLeft = `${Math.max(0, (entry.depth || 1) - 1) * 12}px`;
+          const dot = el("span", `sub-dot ${entry.busy ? "working" : ["error", "failed", "interrupted"].includes(entry.status) ? "failed" : "done"}`);
+          btn.append(dot, el("span", "ctx-agent-title", entry.title || entry.id));
+          btn.title = `Open ${entry.title || entry.id}`;
+          btn.addEventListener("click", () => {
+            if (window.freehandSubagents?.navigate) window.freehandSubagents.navigate(entry.id);
+            else void guard(openSession)(entry.id);
+          });
+          nameTd.append(btn);
+          if (entry.model) nameTd.append(el("div", "ctx-agent-model", modelLabel(entry.model)));
+        }
+        const entryCachedPct = entry.context_tokens > 0 && entry.context_cached_tokens > 0
+          ? ` (${Math.round(100 * Math.min(entry.context_cached_tokens, entry.context_tokens) / entry.context_tokens)}% cached)`
+          : "";
+        const ctxStr = isTotal ? "—"
+          : (entry.context_window ? `${tokens(entry.context_tokens || 0)} / ${tokens(entry.context_window)}`
+            : tokens(entry.context_tokens || 0)) + entryCachedPct;
+        const tokStr = `${tokens(entry.input_tokens || 0)} / ${tokens(entry.output_tokens || 0)}`;
+        const cStr = formatCost(entry, { showZero: entry.any_priced ?? (entry.cost_known !== false && entry.input_tokens > 0) })
+          || (entry.cost_known === false ? "—" : "$0.00");
+        tr.append(nameTd, el("td", "num", ctxStr), el("td", "num", tokStr), el("td", "num", cStr));
+        tbody.append(tr);
+      };
+
+      addRow(selfU, { isSelf: true });
+      for (const a of agents) addRow(a);
+      addRow(totU, { isTotal: true });
+      tbl.append(tbody);
+      usageBox.append(tbl);
+    }
+  };
+  renderUsageSummary();
+
   const used = data.tokens || data.items.reduce((n, i) => n + i.tokens, 0);
   const lede = el("p", "lede", `${plural(data.items.length, "item")}, about ${tokens(used)} tokens`
     + (data.window ? ` of ${tokens(data.window)}. ` : ". ")
@@ -6950,7 +7295,9 @@ const showContext = guard(async () => {
   });
   const path = el("button", "btn", "Copy the file's path");
   path.addEventListener("click", () => copy(data.path, "path copied"));
-  openDrawer("context", "The model's context", [path], [lede, strip, legend, table]);
+  openDrawer("context", "The model's context", [path],
+    [usageBox, el("div", "ctx-section-title", "Transcript"), lede, strip, legend, table]);
+  if (silent) $("drawer-body").scrollTop = scrollTop;
 });
 
 // ---- settings -----------------------------------------------------------------------------------------------------

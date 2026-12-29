@@ -21,7 +21,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
-from freehand import attachments, export, hooks, inputs, questions, session, ui
+from freehand import attachments, export, hooks, inputs, questions, session, subagents, ui
 from freehand.runtime import imagefiles, osutil
 from freehand.runtime.agent import Agent, Cancelled, Resume, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -53,8 +53,19 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
         line = description or next((ln.strip() for ln in str(args.get("command") or "").splitlines() if ln.strip()), "")
         if description:
             label = {"label": description}
-        return ({"kind": "command", "text": line[:160], **label} if event.get("name") == "bash"
-                else {"kind": "tool", "text": str(event.get("name") or ""), **label})
+        name = str(event.get("name") or "")
+        if name == "bash":
+            return {"kind": "command", "text": line[:160], **label}
+        if name in subagents.TOOL_NAMES:
+            sub_label = {
+                "spawn_subagent": (f"Spawning subagent: {session.clean_preview(str(args.get('title') or args.get('task') or ''), 80)}"
+                                   if (args.get("title") or args.get("task")) else "Spawning subagent"),
+                "wait_subagent": "Waiting on subagent",
+                "list_subagents": "Checking subagents",
+                "stop_subagent": "Stopping subagent",
+            }[name]
+            return {"kind": "tool", "text": sub_label, "label": sub_label}
+        return {"kind": "tool", "text": name, **label}
     if kind == "retry":
         return {"kind": "retrying", **label}
     if kind == "compaction_start":
@@ -232,7 +243,7 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
                         "turn": e.get("turn")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
-        elif k in ("bash", "apply_patch", "view_image", "request_user_input"):
+        elif k in ("bash", "apply_patch", "view_image", "request_user_input", *subagents.TOOL_NAMES):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
@@ -248,6 +259,10 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
                 entry["answers"] = questions.answered(r["result"])
                 entry["request"] = questions.pending_id(r["result"])
                 entry["asked_at"] = e.get("called")          # the wait for an answer is not the model's work
+            elif k in subagents.TOOL_NAMES and r:
+                raw_res = str(r.get("result") or "")
+                parsed = _parse_subagent_result(k, raw_res)
+                entry.update(parsed)
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
             out.append(entry)
@@ -298,8 +313,37 @@ def item_summary(item: Any) -> dict[str, Any]:
 said_item = ui.said_item
 
 
+def _parse_subagent_result(name: str, raw: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {"output": clip(raw), "ok": False, "status": "error"}
+    if not isinstance(parsed, dict):
+        return {"output": clip(raw), "ok": True, "status": "done"}
+    ok = bool(parsed.get("ok", True))
+    if not ok:
+        return {"output": str(parsed.get("error") or raw), "ok": False, "status": "error", "subagent_result": parsed}
+    if name == "list_subagents":
+        counts = parsed.get("counts") or {}
+        total = int(counts.get("total") or 0)
+        running = int(counts.get("running") or 0)
+        status = f"{running} running · {total}" if running else (f"{total} subagents" if total != 1 else "1 subagent")
+        return {"output": clip(raw), "ok": True, "status": status, "subagent_result": parsed}
+    if name == "stop_subagent":
+        stopped = parsed.get("stopped") or []
+        status = f"stopped {len(stopped)}" if stopped else "idle"
+        return {"output": clip(raw), "ok": True, "status": status, "subagent_result": parsed}
+    st = str(parsed.get("status") or ("running" if parsed.get("busy") else "done"))
+    if parsed.get("timed_out"):
+        st = "timeout"
+    elif st == "replied":
+        st = "done"
+    return {"output": clip(raw), "ok": st not in ("error", "failed"), "status": st, "subagent_result": parsed}
+
+
 class Controller:
-    def __init__(self, session_dir: Path, cwd: Path, *, user_input: bool = False) -> None:
+    def __init__(self, session_dir: Path, cwd: Path, *, user_input: bool = False,
+                 subagents_host: subagents.SubagentHost | None = None) -> None:
         self.dir, self.cwd = session_dir, cwd
         self.history_index = HistoryIndex()
         self.lock = threading.RLock()
@@ -307,6 +351,10 @@ class Controller:
         self.questions = questions.Questions(self.lock, self.questions_changed, self.send)
         if user_input:
             self.agent.user_input = self.questions
+        self.subagents_host = subagents_host
+        self.is_subagent = session.subagent_meta(session_dir) is not None
+        if subagents_host is not None:
+            self.agent.subagents = subagents.SubagentTool(session_dir, cwd, subagents_host)
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
@@ -359,7 +407,7 @@ class Controller:
         threading.Thread(target=self.watch, name="freehand-watch", daemon=True).start()
 
     # ---- what listeners get --------------------------------------------------------------------------------------- #
-    def emit(self, event: dict[str, Any]) -> None:
+    def emit(self, event: dict[str, Any], *, notify_subagents: bool = True) -> None:
         if event.get("type") == "turn_end":
             self.suggestion_turn = uuid.uuid4().hex if event.get("status") in ("replied", "done") else None
             try:
@@ -397,6 +445,24 @@ class Controller:
                 listener(event)
             except Exception:  # noqa: BLE001  (an interface that went away must not stop the turn)
                 pass
+        if (notify_subagents and self.is_subagent and self.subagents_host is not None
+                and kind in ("model_call", "tool_start", "tool_end", "turn_end", "idle", "interrupt", "text",
+                             "flags", "usage")):
+            self.subagents_host.notify_ancestors(self.dir.name, force=(kind != "text"))
+
+    def last_turn_preview(self) -> dict[str, Any] | None:
+        with self.lock:
+            busy, said, cur_doing = self.busy, self._said, self.doing
+        if busy:
+            if said.strip():
+                text = session.clean_preview(said[-800:], 220)
+                if text:
+                    return {"role": "assistant", "text": text, "at": time.time(), "status": "running"}
+            if cur_doing:
+                label = cur_doing.get("label") or cur_doing.get("text") or cur_doing.get("kind") or "working"
+                return {"role": "tool", "text": session.clean_preview(str(label), 220),
+                        "at": time.time(), "status": "running"}
+        return session.last_turn_preview(self.dir)
 
     def _reply_written(self, start: int, size: int) -> bool:
         # The agent appends to items before writing the assistant record. Only the latter is visible to history.
@@ -450,11 +516,20 @@ class Controller:
         info = session.info(self.dir)
         with self.lock:
             queued, waiting = list(self.queued), list(self.waiting)
+        sub_counts = (self.subagents_host.counts(self.dir.name) if self.subagents_host is not None
+                      else {"direct": len(info.get("subagent_ids") or []),
+                            "total": len(info.get("subagent_ids") or []), "running": 0, "failed": 0})
+        usage = self._usage_summary(sub_counts)
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
+                "subagent": info.get("subagent"),
+                "ancestors": session.ancestors(self.dir) if self.is_subagent else [],
+                "subagent_counts": sub_counts,
+                "usage": usage,
+                "last_turn": self.last_turn_preview(),
                 "image_max_bytes": attachments.budget(cfg),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
                 "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
@@ -464,9 +539,10 @@ class Controller:
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
-                "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
+                "context_tokens": m.get("last_context_tokens") or 0,
+                "context_cached_tokens": m.get("last_cached_tokens") or 0,
+                "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
-                "usage": ui.usage_state(self.agent),
                 "model_calls": m.get("model_calls", 0),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
@@ -474,6 +550,18 @@ class Controller:
                 "undo_off": self.snaps.disabled, "queued": queued,
                 "questions": self.questions.snapshot(),
                 "queued_messages": waiting, "pending": dict(self.pending)}
+
+    def _usage_summary(self, sub_counts: dict[str, int] | None = None, *,
+                       include_breakdown: bool = False) -> dict[str, Any]:
+        if self.subagents_host is not None and (include_breakdown or (sub_counts and sub_counts.get("total"))):
+            return self.subagents_host.usage(self.dir.name, include_breakdown=include_breakdown)
+        own = subagents.SubagentHost._usage_of(self.agent.meta, self.agent.cfg)
+        own["cost_usd"] = round(own["cost_usd"], 6)
+        empty_sub = {**subagents.SubagentHost.blank_usage(), "count": 0, "running": 0}
+        out: dict[str, Any] = {"self": own, "subagents": empty_sub, "total": dict(own)}
+        if include_breakdown:
+            out["agents"] = []
+        return out
 
     def questions_changed(self) -> None:
         self.emit({"type": "questions_changed", "state": self.state()})
@@ -611,7 +699,9 @@ class Controller:
             elif event in ("response.output_item.done", "response.completed", "response.reasoning_summary_part.done"):
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
-            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
+            sub_counts = self.subagents_host.counts(self.dir.name) if self.subagents_host is not None else None
+            self.emit({"type": "tool_start", "name": data["name"], "args": data["args"],
+                       "usage": self._usage_summary(sub_counts)})
             if data["name"] == "bash":
                 self.follow_output()
         elif kind == "tool_end":
@@ -626,6 +716,12 @@ class Controller:
                 event["request"] = questions.pending_id(output)
                 status, output = questions.receipt(output)
                 ok = bool(status)
+            elif data["name"] in subagents.TOOL_NAMES:
+                parsed = _parse_subagent_result(data["name"], output)
+                output = parsed.pop("output", output)
+                ok = bool(parsed.pop("ok", True))
+                status = str(parsed.pop("status", ""))
+                event.update(parsed)
             self.emit({**event, "output": clip(output), "ok": ok, "status": status})
         elif kind == "usage":
             self.emit({"type": "usage", "state": self.state()})
@@ -1411,7 +1507,8 @@ class Controller:
         for r in rows:                               # the API counts tokens for the whole; an item gets its share
             r["tokens"] = round(tokens * r["chars"] / total) if tokens else round(r["chars"] / 4)
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
-                "path": str(self.dir / "transcript.json")}
+                "path": str(self.dir / "transcript.json"),
+                "usage": self._usage_summary(include_breakdown=True)}
 
     def move(self, connection: Any, model: Any) -> None:
         """Continue this conversation on *model* of another saved connection."""

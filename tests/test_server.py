@@ -836,6 +836,16 @@ def test_the_page_comes_in_the_chosen_theme_before_any_script_runs(client):
     assert b"data-theme" not in client.raw("/")[1]
 
 
+def test_language_packs_are_served_from_compressed_startup_snapshots(client, monkeypatch):
+    expected = (server.WEB / "locale-fr.js").read_bytes()
+    assert "/locale-fr.js" not in server.STATIC
+    assert len(server.LANGUAGE_PACKS["/locale-fr.js"]) < len(expected)
+    # A desktop update can replace the installation while the old service finishes a turn.
+    monkeypatch.setattr(server, "WEB", client.hub.cwd)
+    headers, body = client.raw("/locale-fr.js")
+    assert body == expected and headers["Content-Type"] == "text/javascript; charset=utf-8"
+
+
 def test_every_file_of_the_page_is_served_and_the_page_names_them(client):
     page = client.raw("/")[1].decode()
     for name in ("app.css", "app.js", "md.js", "timeline.js", "favicon.svg", "logo-on-light.svg", "logo-on-dark.svg"):
@@ -2103,13 +2113,15 @@ def test_session_state_and_live_stream_report_context_and_caching_cost(project):
     usage_events = [e for e in seen if e["type"] == "usage"]
     assert usage_events, "expected live usage SSE event after model call"
     state = project.request(f"/api/sessions/{sid}")[1]["state"]
-    u = state["usage"]
+    usage = state["usage"]
+    u = usage["self"]
+    assert usage["total"] == u
     assert state["context_tokens"] > 0 and u["input_tokens"] > 0 and u["output_tokens"] > 0
     assert u["cost_known"] is True and u["cost_usd"] > 0
     assert u["cache_cost_usd"] is not None
     assert u["cost_usd"] == pytest.approx(
         u["input_cost_usd"] + u["cache_cost_usd"] + u["output_cost_usd"], abs=1e-5)
-    assert usage_events[-1]["state"]["usage"] == u
+    assert usage_events[-1]["state"]["usage"] == usage
 
 
 def test_web_assets_place_context_and_pricing_menu_in_composer_bar(project):
@@ -2117,6 +2129,7 @@ def test_web_assets_place_context_and_pricing_menu_in_composer_bar(project):
     text = html.decode("utf-8")
     bar = re.search(r'<form id="composer".*?<div class="bar">(.*?)</div>', text, flags=re.S)
     assert bar is not None and 'id="context-meter"' in bar.group(1)
+    assert 'id="meter-wrap"' not in text
     _, app_js = project.raw("/app.js")
     js = app_js.decode("utf-8")
     more_block = re.search(r'\$\("more"\)\.addEventListener\("click",.*?\n\}\);', js, flags=re.S)

@@ -60,8 +60,8 @@ def test_mark_unread_survives_sidebar_refresh_until_reviewed_or_opened(client, c
 
     page = chrome_page
     sid, other = wb.create(client, True), wb.create(client, True)
-    for key, title in ((sid, "Review notes"), (other, "Prepare slides")):
-        record(client.hub.controller(key).dir, title, 1)
+    record(client.hub.controller(sid).dir, "Review notes", 1)
+    record(client.hub.controller(other).dir, "Prepare slides", 2)
     start(page, client, sid)
     row = f"document.querySelector('[data-menu=\"session:{sid}\"]').closest('.row')"
     page.eval("$('more').click()")
@@ -83,9 +83,12 @@ def test_mark_unread_survives_sidebar_refresh_until_reviewed_or_opened(client, c
     assert page.eval(f"!{row}.classList.contains('unread') && $('inbox').classList.contains('quiet-nav')")
     page.eval(f"document.querySelector('[data-menu=\"session:{other}\"]').closest('.row').click()")
     page.wait_for(f"view.session === {other!r}")
+    order = "[...document.querySelectorAll('#conversation-list .row .name')].map(n => n.textContent)"
+    assert page.eval(order) == ["Prepare slides", "Review notes"]
     page.eval(f"{row}.querySelector('button').click()")
     menu_item(page, "Mark as unread")
-    assert page.eval(f"{row}.matches('.unread') && {row} === document.querySelector('#conversation-list .row')")
+    assert page.eval(f"{row}.matches('.unread')")
+    assert page.eval(order) == ["Prepare slides", "Review notes"]
     page.eval(f"{row}.click()")
     page.wait_for(f"view.session === {sid!r} && !{row}.matches('.unread')")
     assert page.eval("$('inbox').classList.contains('quiet-nav')")
@@ -607,10 +610,15 @@ def test_context_meter_in_composer_bar_shows_context_cache_cost_and_total_price(
     assert "100K / 400K" in glance
     assert "cache $0.05" in glance
     assert "$0.08" in glance
+    assert chrome_page.eval("document.querySelector('#context-meter .meter-bar i.cached')"
+                            ".style.getPropertyValue('--cached')") == "20.00"
+    assert chrome_page.eval("document.querySelector('#context-meter .meter-bar i.fresh')"
+                            ".style.getPropertyValue('--fresh')") == "5.00"
     click_control(chrome_page, "#context-meter")
     chrome_page.wait_for("Boolean(document.querySelector('.pop.context-menu'))")
     summary = chrome_page.eval("document.querySelector('.pop.context-menu .ctx-summary').textContent")
     assert "100K / 400K (25%)" in summary
+    assert "Cached 80.0K (80%)" in summary and "Uncached 20.0K" in summary and "Free 300K" in summary
     assert "Total cost" in summary and "$0.08" in summary
     assert "Caching cost" in summary and "$0.05" in summary and "80% cached" in summary
     assert "Cache reads" in summary and "Cache writes" in summary
