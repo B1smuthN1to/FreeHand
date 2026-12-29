@@ -14,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from freehand import __version__, safepath
+from freehand import __version__, prompts, safepath
 from freehand.runtime import agent as runtime
 from freehand.runtime import auth, osutil, providers
 
@@ -629,7 +629,8 @@ def startup_error(problem: str, code: str, as_json: bool) -> int:
 
 
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
-              resume: str | None = None, fork: bool = False) -> int:
+              resume: str | None = None, fork: bool = False, prompt_preset: str | None = None,
+              system_prompt: str | None = None) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
     task is the next message of an earlier session; *fork* goes on in a copy of it; `-` reads the task from
     standard input."""
@@ -662,9 +663,13 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     json_out = sys.stdout if as_json else None
     if d is not None:
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
-        if bound:                                    # a session keeps the API it was started with
-            flags = ", ".join("--" + k.replace("_", "-") for k in bound)
-            print(f"Ignored for a resumed session: {flags}.", file=sys.stderr)
+        ignored = ["--" + k.replace("_", "-") for k in bound]
+        if prompt_preset:
+            ignored.append("--prompt-preset")
+        if system_prompt is not None:
+            ignored.append("--system-prompt")
+        if ignored:                                  # a session keeps the API and system prompt it was started with
+            print(f"Ignored for a resumed session: {', '.join(ignored)}.", file=sys.stderr)
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=task.strip(),
                                       overrides={k: v for k, v in overrides.items() if k not in bound})
     else:
@@ -672,7 +677,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
         if not trusted and (session.project_files(cwd) or session.skills(cwd) != session.skills(cwd, project=False)):
             # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
             print(UNTRUSTED_HEADLESS, file=sys.stderr)
-        d = session.create(cwd, interactive=False, overrides=overrides)
+        d = session.create(cwd, interactive=False, overrides=overrides,
+                           prompt_preset=prompt_preset, system_prompt=system_prompt)
         agent = runtime.Agent(d)
         agent.load_config()
         problem = session.credentials_problem(agent.cfg)
@@ -693,7 +699,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env",
+                 "--prompt-preset", "--system-prompt", "--system-prompt-file"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -747,7 +754,8 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
     return found[pick]["path"] if pick is not None else None
 
 
-def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, Any]) -> int:
+def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, Any], *,
+                    prompt_preset: str | None = None, system_prompt: str | None = None) -> int:
     if not sys.stdin.isatty():
         print("The interactive session needs a terminal; use `freehand -p \"<task>\"` for scripts.", file=sys.stderr)
         return 2
@@ -761,12 +769,18 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     if d is None:
         if session.trust(cwd) is None and ask_trust(cwd) is None:
             return 0
-        d = session.create(cwd, interactive=True, overrides=overrides)
+        d = session.create(cwd, interactive=True, overrides=overrides,
+                           prompt_preset=prompt_preset, system_prompt=system_prompt)
     app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides)
     if resumed:
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
-        if bound:                                    # the transcript is in the session's provider format
-            print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
+        ignored = ["--" + k.replace("_", "-") for k in bound]
+        if prompt_preset:
+            ignored.append("--prompt-preset")
+        if system_prompt is not None:
+            ignored.append("--system-prompt")
+        if ignored:                                  # the transcript and prompt belong to the session
+            print(f"Ignored for a resumed session: {', '.join(ignored)}.", file=sys.stderr)
         # model and effort apply to it, without becoming defaults
         session.apply_run_overrides(app.agent.cfg, {k: v for k, v in overrides.items() if k not in bound})
     try:
@@ -1393,6 +1407,12 @@ def main(argv: list[str] | None = None) -> int:
                              "(--api-base)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
+    parser.add_argument("--prompt-preset", choices=list(prompts.PRESET_ORDER),
+                        help="system prompt preset for a new session (coding, creative, research)")
+    parser.add_argument("--system-prompt", metavar="TEXT",
+                        help="custom system prompt text for a new session")
+    parser.add_argument("--system-prompt-file", metavar="PATH",
+                        help="read a custom system prompt from PATH for a new session")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
@@ -1532,6 +1552,20 @@ def main(argv: list[str] | None = None) -> int:
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
+    if args.system_prompt is not None and args.system_prompt_file is not None:
+        return startup_error("Use either --system-prompt or --system-prompt-file, not both.",
+                             "invalid_request", json_run)
+    custom_prompt: str | None = args.system_prompt
+    if args.system_prompt_file is not None:
+        try:
+            custom_prompt = Path(args.system_prompt_file).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return startup_error(f"Could not read --system-prompt-file: {exc}", "invalid_request", json_run)
+    if custom_prompt is not None:
+        try:
+            custom_prompt = prompts.validate_custom_prompt(custom_prompt)
+        except ValueError as exc:
+            return startup_error(str(exc), "invalid_request", json_run)
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         return startup_error("--provider openai-chat needs --api-base and --model (for example --api-base "
                              "https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).",
@@ -1545,8 +1579,9 @@ def main(argv: list[str] | None = None) -> int:
                        f"The reasoning effort of {probe.get('model')} cannot be set.")
             return startup_error(problem, "invalid_request", json_run)
     if args.task is not None:
-        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume, fork=args.fork)
-    return run_interactive(cwd, args, overrides)
+        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume, fork=args.fork,
+                         prompt_preset=args.prompt_preset, system_prompt=custom_prompt)
+    return run_interactive(cwd, args, overrides, prompt_preset=args.prompt_preset, system_prompt=custom_prompt)
 
 if __name__ == "__main__":
     sys.exit(main())

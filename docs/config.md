@@ -65,6 +65,8 @@ own `config.json`.
 | `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
 | `cache_keepalive_s` | seconds | `240` | Anthropic cache refresh interval during commands; `0` or `null` disables it |
 | `cache_keepalive_max` | count or `null` | `null` | optional cap on refreshes per command |
+| `system_prompt_preset` | `coding`, `creative`, `research` | `coding` | built-in system prompt preset for new sessions (`/prompt`, `--prompt-preset`, **Settings → System prompt**) |
+| `system_prompt` | a string or `null` | `null` | custom base system prompt for new sessions; overrides `system_prompt_preset` (`--system-prompt`, `/prompt edit`, **Settings → System prompt**) |
 | `instruction_fallbacks` | list of file names | `["CLAUDE.md"]` | in a trusted folder, a directory with no `AGENTS.md` reads the first of these that exists instead; never both. `[]` turns it off |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |

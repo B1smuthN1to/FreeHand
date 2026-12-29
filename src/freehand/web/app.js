@@ -95,7 +95,7 @@ const view = {
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], sidebar: null,
   asks: new Map(),                 // what each request that did not wait asked, by its id: see lateReply
   busyIds: null, changes: null, retry: null, retryTimer: null, retrySettle: null, callNodes: new Set(),
-  assetTicket: "", assetTimer: null,
+  assetTicket: "", assetTimer: null, promptData: null,
 };
 // What only this browser needs to remember (which projects are folded): gone in a private window, and that is fine.
 const recall = (key, fallback) => {
@@ -3340,6 +3340,7 @@ function setState(state) {
   setWorking(busy);
   $("composer").classList.toggle("busy", busy);
   drawProjectName();
+  drawPrompt();
   drawModel();
   $("more").disabled = !state;
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
@@ -3566,6 +3567,81 @@ function drawModel() {
   // whose plan or key the open conversation uses (or a new one would), beside Settings where it is changed
   drawService(from.service || "");
   chip.hidden = !from.model;
+  drawPrompt();
+}
+
+const PROMPT_LABELS = { coding: "Coding", creative: "Creative writing", research: "General research", custom: "Custom" };
+
+function normalizePromptText(text) {
+  const norm = String(text || "").replace(/\r\n?/g, "\n");
+  return norm.endsWith("\n") ? norm : `${norm}\n`;
+}
+
+function promptStats(text) {
+  const trimmed = String(text || "").trim();
+  const words = trimmed ? trimmed.split(/\s+/).length : 0;
+  const approxTokens = trimmed ? Math.max(1, Math.round(trimmed.length / 4)) : 0;
+  const missing = trimmed && !trimmed.includes("{transcript_path}") ? ["{transcript_path}"] : [];
+  return { words, chars: trimmed.length, approxTokens, missing };
+}
+
+async function fetchPromptData(force = false) {
+  if (!force && view.promptData) return view.promptData;
+  const data = await api("/api/prompt");
+  view.promptData = data;
+  return data;
+}
+
+function activeNewPrompt() {
+  const saved = view.overview?.prompt || { preset: "coding", base_preset: "coding", label: "Coding", customized: false };
+  if (typeof view.next?.system_prompt === "string" && view.next.system_prompt.trim()) {
+    return {
+      preset: "custom",
+      basePreset: view.next.prompt_preset || saved.base_preset || "coding",
+      label: PROMPT_LABELS.custom,
+      override: true,
+    };
+  }
+  if (view.next?.prompt_preset) {
+    const preset = view.next.prompt_preset;
+    return {
+      preset,
+      basePreset: preset,
+      label: PROMPT_LABELS[preset] || saved.label || "Coding",
+      override: preset !== saved.preset,
+    };
+  }
+  return {
+    preset: saved.preset || "coding",
+    basePreset: saved.base_preset || "coding",
+    label: saved.label || PROMPT_LABELS[saved.preset] || "Coding",
+    override: false,
+  };
+}
+
+function setNextPrompt(preset, customText) {
+  const next = { ...(view.next || {}) };
+  if (preset) next.prompt_preset = preset; else delete next.prompt_preset;
+  if (customText !== null && customText !== undefined) next.system_prompt = customText; else delete next.system_prompt;
+  view.next = Object.keys(next).length ? next : null;
+  keep("next", view.next);
+  drawPrompt();
+}
+
+function drawPrompt() {
+  const chip = $("prompt");
+  if (!chip) return;
+  const show = !view.session && Boolean(view.overview?.ready);
+  chip.hidden = !show;
+  if (!show) return;
+  const current = activeNewPrompt();
+  chip.replaceChildren(el("span", "prompt-label", current.label));
+  if (current.override) chip.append(el("span", "prompt-tag", "this chat"));
+  chip.append(icon("down"));
+  chip.classList.toggle("customized", Boolean(current.override || current.preset !== "coding"));
+  chip.title = current.override
+    ? `System prompt: ${current.label} (for this new conversation)`
+    : `System prompt: ${current.label} (default for new conversations)`;
 }
 
 const formatCost = (u, { showZero = false } = {}) => {
@@ -3809,7 +3885,12 @@ async function loadOverview(cwd, current = () => true, refreshSidebar = true) {
   if (!view.models) prefetchModels();               // so the model picker opens with its list
   try { localStorage.setItem("freehand.cwd", data.cwd); } catch { /* not kept */ }
   applyTheme(data.theme);
+  if (view.promptData && data.prompt
+      && (view.promptData.preset !== data.prompt.preset || view.promptData.base_preset !== data.prompt.base_preset)) {
+    view.promptData = null;
+  }
   if (!view.state || pickerName() !== previousName) drawModel();
+  else drawPrompt();
   $("about").textContent = "";                        // the version is in Settings, About
   drawSessions();
   if (view.sidebar && refreshSidebar) loadSidebarPage();
@@ -5021,12 +5102,20 @@ function watchServer(id, stream) {
 
 async function createSession() {
   const extra = window.freehandNewSession?.() || {};      // a worktree of its own, chosen under the message
+  const promptExtra = {};
+  if (typeof view.next?.system_prompt === "string" && view.next.system_prompt.trim()) {
+    promptExtra.system_prompt = view.next.system_prompt;
+    if (view.next.prompt_preset) promptExtra.prompt_preset = view.next.prompt_preset;
+  } else if (view.next?.prompt_preset) {
+    promptExtra.prompt_preset = view.next.prompt_preset;
+  }
+  const payload = { ...locationBody(), ...extra, ...promptExtra };
   const made = (id) => {
     dispatchEvent(new CustomEvent("freehand-session-created", { detail: { id, ...extra } }));
     return id;
   };
   try {
-    return made((await api("/api/sessions", { ...locationBody(), ...extra })).id);
+    return made((await api("/api/sessions", payload)).id);
   } catch (err) {
     if (err.code !== "needs_trust") throw err;
     // the folder on a line of its own, where it can be read, and what trusting it does and does not mean
@@ -5041,7 +5130,7 @@ async function createSession() {
       { value: false, label: "No", detail: "Its AGENTS.md and project skills are left out" }]);
     if (trusted === null) return null;
     await api("/api/trust", { cwd: view.cwd, trusted });
-    return made((await api("/api/sessions", { ...locationBody(), ...extra })).id);
+    return made((await api("/api/sessions", payload)).id);
   }
 }
 
@@ -5782,6 +5871,7 @@ const COMMANDS = [
   ["/new", "start a new session in this folder", () => clearSession()],
   ["/model", "switch the model", () => pickModelAndEffort()],
   ["/effort", "reasoning effort", () => pickEffort($("model"))],
+  ["/prompt", "choose or customize the system prompt for new sessions", () => openSettings("prompt")],
   ["/diff", "what the files changed since your last message", () => showChanges()],
   ["/undo", "put the files back as they were before your last message", () => undo()],
   ["/rewind", "go back to before one of your messages", () => pickRewind()],
@@ -6460,6 +6550,174 @@ function pickEffort(anchor) {
   popMenu(anchor, ["reasoning effort", ...offered.map((effort) => [
     effortName(effort, offered).toLowerCase(),
     guard(async () => { await setEffort(effort); input.focus(); }), "", "", effort === effortNow()])]);
+}
+
+async function pickPrompt(anchor = $("prompt")) {
+  if (view.session) { openSettings("prompt"); return; }
+  if (toggleMenuClosed(anchor)) return;
+  closeMenus();
+  view.menuFrom = anchor;
+  anchor.setAttribute("aria-expanded", "true");
+  const pop = el("div", "pop prompt-pop");
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-label", "System prompt");
+  pop.tabIndex = -1;
+  const head = el("div", "prompt-pop-head");
+  const titleWrap = el("div", "prompt-pop-title");
+  titleWrap.append(el("b", "", "System prompt"), el("span", "prompt-pop-sub", "New conversation"));
+  const toSettings = el("button", "quiet prompt-pop-settings", "Settings…");
+  toSettings.type = "button";
+  toSettings.addEventListener("click", () => { closeMenus(); openSettings("prompt"); });
+  head.append(titleWrap, toSettings);
+
+  const presetsBar = el("div", "prompt-presets");
+  presetsBar.setAttribute("role", "group");
+  presetsBar.setAttribute("aria-label", "System prompt preset");
+  const desc = el("p", "prompt-pop-desc");
+  const editor = el("textarea", "prompt-pop-editor");
+  editor.rows = 8;
+  editor.spellcheck = true;
+  editor.setAttribute("aria-label", "System prompt text");
+  const meta = el("div", "prompt-meta");
+  const stats = el("span", "prompt-stats");
+  const hintNote = el("span", "prompt-hint");
+  hintNote.hidden = true;
+  meta.append(stats, hintNote);
+
+  const footer = el("div", "prompt-pop-actions");
+  const reset = el("button", "btn prompt-reset", "Reset");
+  reset.type = "button";
+  const saveDefault = el("button", "btn prompt-save-default", "Save as default");
+  saveDefault.type = "button";
+  const doneBtn = el("button", "btn ink prompt-done", "Done");
+  doneBtn.type = "button";
+  doneBtn.addEventListener("click", () => { closeMenus(); input.focus(); });
+  footer.append(reset, el("span", "grow"), saveDefault, doneBtn);
+  pop.append(head, presetsBar, desc, editor, meta, footer);
+
+  let data = view.promptData, selectedBase = "coding", saving = false;
+  const place = () => {
+    const box = anchor.getBoundingClientRect();
+    const below = innerHeight - box.bottom > box.top && box.bottom + 6 + pop.offsetHeight < innerHeight;
+    const left = Math.min(Math.max(box.right - pop.offsetWidth, 8), innerWidth - pop.offsetWidth - 8);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${below ? box.bottom + 6 : Math.max(box.top - pop.offsetHeight - 6, 8)}px`;
+    growFrom(pop, box, left, below);
+  };
+  const presetById = (id) => data?.presets?.find((p) => p.id === id);
+  const syncMeta = () => {
+    const text = editor.value;
+    const info = promptStats(text);
+    stats.textContent = info.chars ? `${info.words} words · ~${info.approxTokens} tokens` : "Prompt cannot be empty";
+    stats.classList.toggle("err", !info.chars);
+    if (info.missing.length) {
+      hintNote.textContent = `Missing ${info.missing.join(", ")}`;
+      hintNote.hidden = false;
+    } else hintNote.hidden = true;
+    const sameAsSaved = data && info.chars && normalizePromptText(text) === normalizePromptText(data.text);
+    const chosen = presetById(selectedBase);
+    const sameAsPreset = chosen && info.chars && normalizePromptText(text) === normalizePromptText(chosen.text);
+    desc.textContent = sameAsPreset ? chosen.description
+      : sameAsSaved ? "Custom default prompt for new conversations."
+        : "Custom prompt for this new conversation.";
+    presetsBar.querySelectorAll("button").forEach((b) => {
+      const on = b.dataset.preset === selectedBase;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+    reset.disabled = saving || Boolean(sameAsSaved && !activeNewPrompt().override);
+    saveDefault.disabled = saving || !info.chars || Boolean(sameAsSaved);
+  };
+  const applyDraft = () => {
+    if (!data) return;
+    const text = editor.value;
+    if (!text.trim()) { syncMeta(); return; }
+    const norm = normalizePromptText(text);
+    if (norm === normalizePromptText(data.text)) {
+      setNextPrompt(null, null);
+    } else {
+      const matched = data.presets.find((p) => normalizePromptText(p.text) === norm);
+      if (matched) {
+        selectedBase = matched.id;
+        setNextPrompt(matched.id, null);
+      } else {
+        setNextPrompt(selectedBase, text);
+      }
+    }
+    syncMeta();
+  };
+  const hydrate = (nextData) => {
+    data = nextData;
+    presetsBar.replaceChildren();
+    for (const p of data.presets) {
+      const btn = el("button", "", p.name);
+      btn.type = "button";
+      btn.dataset.preset = p.id;
+      btn.title = p.description;
+      btn.addEventListener("click", () => {
+        selectedBase = p.id;
+        editor.value = p.text;
+        applyDraft();
+      });
+      presetsBar.append(btn);
+    }
+    const active = activeNewPrompt();
+    selectedBase = active.basePreset || data.base_preset || "coding";
+    if (typeof view.next?.system_prompt === "string" && view.next.system_prompt.trim()) {
+      editor.value = view.next.system_prompt;
+    } else if (view.next?.prompt_preset && presetById(view.next.prompt_preset)) {
+      editor.value = presetById(view.next.prompt_preset).text;
+    } else {
+      editor.value = data.text;
+    }
+    syncMeta();
+    place();
+  };
+  editor.addEventListener("input", applyDraft);
+  reset.addEventListener("click", () => {
+    if (!data) return;
+    setNextPrompt(null, null);
+    selectedBase = data.base_preset || "coding";
+    editor.value = data.text;
+    syncMeta();
+  });
+  saveDefault.addEventListener("click", guard(async () => {
+    if (!data || !editor.value.trim() || saving) return;
+    saving = true;
+    syncMeta();
+    try {
+      const updated = await api("/api/prompt", { preset: selectedBase, text: editor.value });
+      view.promptData = updated;
+      setNextPrompt(null, null);
+      await loadOverview();
+      if (pop.isConnected) hydrate(updated);
+      toast("Saved for new conversations");
+    } finally {
+      saving = false;
+      if (pop.isConnected) syncMeta();
+    }
+  }));
+  pop.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); leaveMenu(); }
+  });
+  document.body.append(pop);
+  if (data) hydrate(data);
+  else {
+    desc.textContent = "Loading…";
+    editor.disabled = true;
+    place();
+  }
+  watchMenu(pop, anchor);
+  try {
+    const fresh = await fetchPromptData(true);
+    if (!pop.isConnected) return;
+    const hadDraft = !editor.disabled && editor.value !== (data?.text || "");
+    editor.disabled = false;
+    if (!hadDraft) hydrate(fresh);
+    else { data = fresh; syncMeta(); }
+  } catch (err) {
+    if (pop.isConnected) { desc.textContent = err.message; }
+  }
 }
 
 // ---- the drawer: changes, context ---------------------------------------------------------------------------------
@@ -7184,16 +7442,36 @@ const showContext = guard(async ({ silent = false } = {}) => {
                el("td", "prev", item.preview + (item.images ? `  [${plural(item.images, "image")}]` : "")));
     table.append(row);
   });
+  const promptNodes = [];
+  if (typeof data.prompt === "string" && data.prompt.trim()) {
+    const details = el("details", "ctx-prompt");
+    const sum = el("summary");
+    const info = promptStats(data.prompt);
+    sum.append(el("span", "", "System prompt"),
+               el("span", "ctx-prompt-badge", data.prompt_label || "Coding"),
+               el("span", "ctx-prompt-tok", `~${info.approxTokens} tokens`));
+    const body = el("div", "ctx-prompt-body");
+    body.append(el("pre", "ctx-prompt-text", data.prompt.trimEnd()));
+    const actions = el("div", "ctx-prompt-actions");
+    const customize = el("button", "btn", "Customize for new conversations");
+    customize.type = "button";
+    customize.addEventListener("click", () => openSettings("prompt"));
+    actions.append(customize);
+    body.append(actions);
+    details.append(sum, body);
+    promptNodes.push(details);
+  }
   const path = el("button", "btn", "Copy the file's path");
   path.addEventListener("click", () => copy(data.path, "path copied"));
   openDrawer("context", "The model's context", [path],
-    [usageBox, el("div", "ctx-section-title", "Transcript"), lede, strip, legend, table]);
+    [usageBox, ...promptNodes, el("div", "ctx-section-title", "Transcript"), lede, strip, legend, table]);
   if (silent) $("drawer-body").scrollTop = scrollTop;
 });
 
 // ---- settings -----------------------------------------------------------------------------------------------------
 const TABS = [["defaults", "General"], ["appearance", "Appearance"], ["shortcuts", "Shortcuts"],
-              ["account", "Models"], ["context", "Context"], ["mcp", "MCP servers"], ["skills", "Skills"],
+              ["account", "Models"], ["prompt", "System prompt"], ["context", "Context"],
+              ["mcp", "MCP servers"], ["skills", "Skills"],
               ["usage", "Usage"], ["workspaces", "Workspaces"], ["trash", "Trash"], ["about", "About"]];
 const SETTINGS_GROUPS = { mcp: "Tools", usage: "Data", about: "Freehand" };
 // what each page is for, under its title: one line, in the person's terms
@@ -7202,6 +7480,7 @@ const SETTINGS_HEADS = {
   appearance: ["Appearance", "Theme, type and spacing. The theme follows you to every window."],
   shortcuts: ["Shortcuts", "Keys for what you do most. Choose one and press the new keys."],
   account: ["Models", "The model new conversations use, and how Freehand reaches it. Open conversations keep theirs."],
+  prompt: ["System prompt", "What new conversations start with. Open conversations keep theirs."],
   context: ["Context", "What happens when a long conversation outgrows the model's context window."],
   mcp: ["MCP servers", "Tools from MCP servers. The model reaches them from bash with freehand mcp."],
   skills: ["Skills", "Instructions you keep for particular kinds of task, read by the model when one matches."],
@@ -7299,6 +7578,7 @@ async function openSettings(tab = null, adding = null) {
   const communicationScopes = {progress_updates: progressSession ? "current" : "defaults",
     next_question: progressSession ? "current" : "defaults"};
   const mcpDraft = { name: "", target: "", pairs: "" };
+  let promptDraft = null;
   await openDialog((box, done) => {
     const alive = () => dialog.open && dialogResolve === done;
     const close = el("button", "icon settings-close");
@@ -7357,6 +7637,168 @@ async function openSettings(tab = null, adding = null) {
           data = await api(settingsUrl);
           if (alive()) draw();
         }});
+      },
+      prompt() {
+        const current = data.prompt || { preset: "coding", base_preset: "coding", label: "Coding",
+          customized: false, text: "", presets: [] };
+        if (!promptDraft) promptDraft = { basePreset: current.base_preset || "coding", text: current.text || "" };
+        const presetById = (id) => current.presets.find((p) => p.id === id);
+        const isDirty = () => {
+          const savedNorm = normalizePromptText(current.text);
+          const draftNorm = promptDraft.text.trim() ? normalizePromptText(promptDraft.text) : "";
+          return draftNorm !== savedNorm;
+        };
+        let saving = false;
+        const persist = async (payload) => {
+          saving = true;
+          updateState();
+          try {
+            const updated = await api("/api/prompt", payload);
+            if (!alive()) return;
+            data.prompt = updated;
+            view.promptData = updated;
+            promptDraft = { basePreset: updated.base_preset || "coding", text: updated.text || "" };
+            setNextPrompt(null, null);
+            await loadOverview();
+            if (alive()) draw();
+            toast("Saved for new conversations");
+          } catch (err) {
+            toast(err.message);
+          } finally {
+            saving = false;
+            if (alive()) updateState();
+          }
+        };
+
+        pane.append(el("h3", "", "Preset"));
+        const presetButtons = [];
+        for (const p of current.presets) {
+          const btn = el("button", "card prompt-preset");
+          btn.type = "button";
+          btn.dataset.preset = p.id;
+          const what = el("div", "what");
+          what.append(el("b", "", p.name), el("span", "", p.description));
+          const mark = el("span", "");
+          btn.append(what, mark);
+          btn.addEventListener("click", () => {
+            if (saving) return;
+            if (!isDirty()) {
+              if (current.preset === p.id && !current.customized) return;
+              void persist({ preset: p.id });
+            } else {
+              promptDraft = { basePreset: p.id, text: p.text };
+              editor.value = p.text;
+              updateState();
+            }
+          });
+          presetButtons.push([p, btn, mark]);
+          pane.append(btn);
+        }
+
+        pane.append(el("h3", "", "System prompt text"));
+        const field = el("label", "wb-field prompt-field");
+        const caption = el("span", "", "Prompt sent to the model");
+        caption.append(el("small", "", "Applies to new conversations. {transcript_path}, {image_part}, and "
+          + "Tool: bash. are filled in when a session starts."));
+        const editor = el("textarea", "prompt-editor");
+        editor.rows = 12;
+        editor.spellcheck = true;
+        editor.value = promptDraft.text;
+        const meta = el("div", "prompt-meta");
+        const stats = el("span", "prompt-stats");
+        const badge = el("span", "prompt-state");
+        const hintNote = el("span", "prompt-hint");
+        hintNote.hidden = true;
+        meta.append(stats, badge, hintNote);
+        field.append(caption, editor, meta);
+        pane.append(field);
+
+        const actionsRow = el("div", "row settings-actions prompt-actions");
+        const resetPreset = el("button", "btn prompt-reset-preset", "Reset to preset");
+        resetPreset.type = "button";
+        const resetDefault = el("button", "btn prompt-reset-default", "Reset to default");
+        resetDefault.type = "button";
+        const discard = el("button", "btn prompt-discard", "Discard changes");
+        discard.type = "button";
+        const save = el("button", "btn ink prompt-save", "Save for new conversations");
+        save.type = "button";
+        actionsRow.append(resetPreset, resetDefault, el("span", "grow"), discard, save);
+        pane.append(actionsRow);
+
+        pane.append(el("p", "lede", "Interactive sessions also append a short note about turns (and image display "
+          + "in web and desktop). Existing conversations keep the prompt they started with."));
+
+        const updateState = () => {
+          const text = promptDraft.text;
+          const info = promptStats(text);
+          const dirty = isDirty();
+          const base = presetById(promptDraft.basePreset);
+          const matchesBase = Boolean(base && info.chars
+            && normalizePromptText(text) === normalizePromptText(base.text));
+          stats.textContent = info.chars ? `${info.words} words · ~${info.approxTokens} tokens`
+            : "Prompt cannot be empty";
+          stats.classList.toggle("err", !info.chars);
+          badge.textContent = dirty ? "Unsaved changes"
+            : current.customized ? "Custom" : `Preset: ${current.label}`;
+          badge.classList.toggle("unsaved", dirty);
+          if (info.missing.length) {
+            hintNote.textContent = `Missing ${info.missing.join(", ")}`;
+            hintNote.hidden = false;
+          } else hintNote.hidden = true;
+
+          for (const [p, btn, mark] of presetButtons) {
+            const active = !dirty && current.preset === p.id && !current.customized;
+            const selected = promptDraft.basePreset === p.id;
+            btn.classList.toggle("on", active || (dirty && selected && matchesBase));
+            btn.setAttribute("aria-pressed", String(active || (dirty && selected && matchesBase)));
+            mark.className = active ? "has" : "count";
+            mark.textContent = active ? "Active"
+              : dirty && selected && matchesBase ? "Selected"
+                : !dirty && current.customized && current.base_preset === p.id ? "Base" : "";
+          }
+          resetPreset.hidden = matchesBase && (!current.customized || dirty);
+          resetPreset.disabled = saving;
+          resetDefault.hidden = !dirty && current.preset === "coding" && !current.customized;
+          resetDefault.disabled = saving;
+          discard.hidden = !dirty;
+          discard.disabled = saving;
+          save.disabled = saving || !dirty || !info.chars;
+        };
+
+        editor.addEventListener("input", () => {
+          promptDraft.text = editor.value;
+          const matched = promptDraft.text.trim()
+            ? current.presets.find((p) => normalizePromptText(p.text) === normalizePromptText(promptDraft.text))
+            : null;
+          if (matched) promptDraft.basePreset = matched.id;
+          updateState();
+        });
+        resetPreset.addEventListener("click", () => {
+          const base = presetById(promptDraft.basePreset) || current.presets[0];
+          if (!base || saving) return;
+          if (!isDirty() && current.customized) {
+            void persist({ preset: base.id });
+          } else {
+            promptDraft.text = base.text;
+            editor.value = base.text;
+            updateState();
+          }
+        });
+        resetDefault.addEventListener("click", () => {
+          if (saving) return;
+          void persist({ reset: true });
+        });
+        discard.addEventListener("click", () => {
+          if (saving) return;
+          promptDraft = { basePreset: current.base_preset || "coding", text: current.text || "" };
+          editor.value = promptDraft.text;
+          updateState();
+        });
+        save.addEventListener("click", () => {
+          if (saving || !promptDraft.text.trim()) return;
+          void persist({ preset: promptDraft.basePreset, text: promptDraft.text });
+        });
+        updateState();
       },
       defaults() {
         const v = data.values;
@@ -7875,6 +8317,7 @@ $("service").addEventListener("click", () => openSettings("usage"));
 for (const kind of ["mouseenter", "focus"]) {
   $("service").addEventListener(kind, () => drawService(serviceLimits.name || "", true));
 }
+$("prompt")?.addEventListener("click", () => void pickPrompt($("prompt")));
 $("model").addEventListener("click", () => pickModelAndEffort());
 $("meter")?.addEventListener("click", () => {
   if (view.drawer === "context") closeDrawer();

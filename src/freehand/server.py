@@ -38,8 +38,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from freehand import (__version__, attachments, connections, export, mcp, modelicons, session, session_search,
-                      snapshots, subagents, ui, usercommands, workbench)
+from freehand import (__version__, attachments, connections, export, mcp, modelicons, prompts, session,
+                      session_search, snapshots, subagents, ui, usercommands, workbench)
 from freehand.control import IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, osutil, providers
@@ -78,8 +78,8 @@ FILES_MAX = 20000              # files looked through for an @ mention
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
 # the page's own slash commands: a command file or skill of the same name does not take their place
-PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
-                 "skills", "login", "settings", "help", "pin", "archive", "add-dir", "remove-dir")
+PAGE_COMMANDS = ("new", "model", "effort", "prompt", "diff", "undo", "rewind", "context", "rename", "export", "copy",
+                 "mcp", "skills", "login", "settings", "help", "pin", "archive", "add-dir", "remove-dir")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
             "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
             "next_question": (None, False, True)}
@@ -624,6 +624,7 @@ class Hub:
                 # not set, the page shows thoughts as text (the terminal, short of room, shows their titles); the
                 # work of a turn is folded into one line either way
                 "show_thinking": settings.get("show_thinking") or "full",
+                "prompt": prompts.overview(settings, default_path=session.PROMPT),
                 "ready": self.ready(settings), "git": root is not None}
 
     def ready(self, settings: dict[str, Any]) -> bool:
@@ -698,6 +699,7 @@ class Hub:
                 "mcp": [{"name": n, "target": mcp.describe(spec), "kind": "url" if spec.get("url") else "command"}
                         for n, spec in mcp.servers(s).items()],
                 "skills": session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True),
+                "prompt": prompts.summary(s, default_path=session.PROMPT),
                 "instructions": str(user) if user else None, "home": str(auth.home()), "version": __version__,
                 "paths": {"config": str(session.settings_path()), "sessions": str(session.sessions_dir())}}
 
@@ -903,13 +905,21 @@ class Hub:
             found.append((str(name), path.read_bytes()))
         return found
 
-    def create(self, cwd: Path | None, worktree: Any = None) -> Controller:
+    def create(self, cwd: Path | None, worktree: Any = None, *,
+               prompt_preset: Any = None, system_prompt: Any = None) -> Controller:
         """A new session in *cwd*, started as the terminal interface starts one: whether the folder's AGENTS.md and
         skills are loaded follows whether it is trusted, and a folder nobody has decided about is asked about first
         (code "needs_trust")."""
         if self.workbench.config_problem():
             raise ApiError(409, "Fix the invalid configuration in Service health before starting a conversation.")
         session.sync_catalog_later()                 # a server stays up for days; a start is not often enough
+        try:
+            if prompt_preset is not None:
+                prompt_preset = prompts.validate_preset(prompt_preset)
+            if system_prompt is not None:
+                system_prompt = prompts.validate_custom_prompt(system_prompt)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
         if cwd is not None and session.trust(cwd) is None:
             raise ApiError(409, "Do you trust the files in this folder?", "needs_trust",
                            project=session.project_key(cwd))
@@ -920,9 +930,11 @@ class Hub:
             base = str(worktree.get("base") or "")
             target = gitflow.new_worktree(cwd, worktree.get("branch"), base)
             d = session.create(target, interactive=True, worktree={"project": cwd, "branch": worktree["branch"],
-                                                                   "base": base}, web=True)
+                                                                   "base": base}, web=True,
+                               prompt_preset=prompt_preset, system_prompt=system_prompt)
         else:
-            d = session.create(cwd, interactive=True, web=True)
+            d = session.create(cwd, interactive=True, web=True,
+                               prompt_preset=prompt_preset, system_prompt=system_prompt)
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
@@ -1121,6 +1133,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json({"commands": hub.commands(hub.location(query), hub.controller(sid) if sid else None)})
         elif parts == ["api", "settings"]:
             self.json(hub.settings(hub.location(query)))
+        elif parts == ["api", "prompt"]:
+            self.json(prompts.summary(session.load_settings(), default_path=session.PROMPT))
         elif parts == ["api", "search"]:
             q = str(query.get("q") or "")[:200]
 
@@ -1378,7 +1392,20 @@ class Handler(BaseHTTPRequestHandler):
                 snapshots.warm_async(hub.folder(data["cwd"]))
             return {"ok": True}
         if parts == ["api", "sessions"]:
-            return {"id": hub.create(hub.location(data), data.get("worktree")).dir.name}
+            return {"id": hub.create(hub.location(data), data.get("worktree"),
+                                     prompt_preset=data.get("prompt_preset"),
+                                     system_prompt=data.get("system_prompt")).dir.name}
+        if parts == ["api", "prompt"]:
+            if data.get("reset") is True:
+                return session.save_prompt_settings(reset=True)
+            preset = data.get("preset")
+            text = data.get("text")
+            if preset is None and text is None:
+                raise ApiError(400, "Provide a preset or custom system prompt text.")
+            try:
+                return session.save_prompt_settings(preset=preset, custom=text)
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from None
         if parts == ["api", "projects", "rename"]:
             hub.rename_project(data.get("path"), data.get("name"))
             return {"ok": True}

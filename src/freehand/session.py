@@ -18,7 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
-from freehand import modelmetadata, safepath
+from freehand import modelmetadata, prompts, safepath
 from freehand.runtime import auth, imagefiles, osutil, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
 
@@ -335,6 +335,52 @@ def save_setting(key: str, value: Any) -> None:
         data[key] = value
         sync_connection(data)
         write_settings(data)
+
+
+def base_prompt(d: Path) -> str:
+    """The base system prompt saved for session *d*, without trailing interface notes."""
+    try:
+        raw = (d / "prompt.md").read_text(encoding="utf-8")
+    except OSError:
+        return prompts.preset_text(prompts.DEFAULT_PRESET, default_path=PROMPT)
+    return prompts.strip_session_notes(raw, display_note=DISPLAY_NOTE, interactive_note=INTERACTIVE_NOTE)
+
+
+def save_prompt_settings(*, preset: str | None = None, custom: str | None = None,
+                         reset: bool = False) -> dict[str, Any]:
+    """Persist default system prompt settings for new sessions and return the updated summary."""
+    with _settings_lock():
+        data = read_settings()
+        if reset:
+            data.pop("system_prompt", None)
+            data.pop("system_prompt_preset", None)
+        elif custom is not None:
+            normalized = prompts.validate_custom_prompt(custom)
+            preferred = (prompts.validate_preset(preset) if preset is not None
+                         else data.get("system_prompt_preset")
+                         if data.get("system_prompt_preset") in prompts.PRESET_ORDER else prompts.DEFAULT_PRESET)
+            resolved_text, effective = prompts.resolve({}, preset=preferred, custom=normalized, default_path=PROMPT)
+            if effective == "custom":
+                data["system_prompt"] = resolved_text
+                if preferred == prompts.DEFAULT_PRESET:
+                    data.pop("system_prompt_preset", None)
+                else:
+                    data["system_prompt_preset"] = preferred
+            else:
+                data.pop("system_prompt", None)
+                if effective == prompts.DEFAULT_PRESET:
+                    data.pop("system_prompt_preset", None)
+                else:
+                    data["system_prompt_preset"] = effective
+        elif preset is not None:
+            chosen = prompts.validate_preset(preset)
+            data.pop("system_prompt", None)
+            if chosen == prompts.DEFAULT_PRESET:
+                data.pop("system_prompt_preset", None)
+            else:
+                data["system_prompt_preset"] = chosen
+        write_settings(data)
+        return prompts.summary(data, default_path=PROMPT)
 
 
 def additional_directories(project: Path, settings: dict[str, Any] | None = None) -> list[Path]:
@@ -780,7 +826,11 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
-           subagent: dict[str, Any] | None = None) -> Path:
+           subagent: dict[str, Any] | None = None, prompt_preset: str | None = None,
+           system_prompt: str | None = None) -> Path:
+    prompt, effective_preset = prompts.resolve(
+        load_settings(), preset=prompt_preset, custom=system_prompt, default_path=PROMPT
+    )
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -789,7 +839,6 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         # Outside the session: trashing its conversation must not remove files a branch still works on.
         cwd = (auth.home() / "workspaces" / sid).resolve()
         cwd.mkdir(parents=True)
-    prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8", newline="\n")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
@@ -802,7 +851,8 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         config.update(workdir=str(cwd), project_instructions=False)
     (d / "config.json").write_text(json.dumps(config, indent=1) + "\n", encoding="utf-8")
     info: dict[str, Any] = {"id": sid, "cwd": str(cwd), "project": str(cwd) if project else None,
-                            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive}
+                            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "interactive": interactive,
+                            "prompt_preset": effective_preset}
     if worktree and project:
         info.update(project=str(worktree["project"]), worktree={k: str(worktree.get(k) or "")
                                                                  for k in ("branch", "base")})
@@ -1196,6 +1246,10 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     for name in ("config.json", "prompt.md", "snapshots.json"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
+    if src.get("prompt_preset"):
+        new_info = _header(new)
+        new_info["prompt_preset"] = src["prompt_preset"]
+        _atomic_write_json(new / "session.json", new_info)
     for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)

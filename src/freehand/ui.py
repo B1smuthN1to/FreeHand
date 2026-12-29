@@ -18,6 +18,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -42,8 +43,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
-                      session, style, tui, updates, usercommands)
+from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, prompts,
+                      questions, session, style, tui, updates, usercommands)
 from freehand.runtime import auth, osutil, providers
 from freehand.runtime.agent import PRICING, Agent, Cancelled, SessionBusy, base_model, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
@@ -76,6 +77,7 @@ COMMAND_GROUPS = [
     ("Setup", {
         "/login": "sign in with ChatGPT, or save an OpenAI or Anthropic API key",
         "/logout": "remove the ChatGPT sign-in or a saved API key",
+        "/prompt": "choose or customize the system prompt for new sessions",
         "/mcp": "your MCP servers and their tools",
         "/skills": "the skills a new session here is told about",
         "/add-dir": "add a folder to @ file completion",
@@ -2615,6 +2617,8 @@ class Interactive:
         used = m["last_context_tokens"]
         cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
         grid.add_row("Model", f"{cfg['model']} · {cfg.get('reasoning_effort')} · {cfg.get('provider') or 'openai-responses'}")
+        preset = session.info(self.dir).get("prompt_preset") or prompts.DEFAULT_PRESET
+        grid.add_row("Prompt", prompts.label(preset))
         grid.add_row("Account", plan_text(self.agent))
         grid.add_row("Credentials", " · ".join(self.credentials()) or Text("none: /login", style="warn"))
         grid.add_row("Context", f"{used:,} tokens" + (f" of {window:,} ({100 * used / window:.0f}%)" if window else ""))
@@ -2847,6 +2851,8 @@ class Interactive:
                 self.say("The context is unchanged.", "dim")
             else:
                 self.say("Your edits are sent with the next message (an invalid edit is reported and ignored).", "dim")
+        elif cmd == "/prompt":
+            self.prompt_settings(arg)
         elif cmd == "/skills":
             found = session.skills(self.cwd, self.agent.cfg.get("project_instructions", True) is not False)
             grid = Table.grid(padding=(0, 2))
@@ -2895,6 +2901,84 @@ class Interactive:
         elif cmd == "/copy":
             self.copy(arg)
         return None
+
+    def prompt_settings(self, arg: str) -> None:
+        """Choose a built-in system prompt preset or live-edit a custom prompt for new sessions."""
+        current = prompts.summary(session.load_settings(), default_path=session.PROMPT)
+
+        def apply(saved: dict[str, Any]) -> None:
+            if not self.agent.items:
+                (self.dir / "prompt.md").write_text(saved["text"] + session.INTERACTIVE_NOTE,
+                                                    encoding="utf-8", newline="\n")
+                info = session._header(self.dir)
+                info["prompt_preset"] = saved["preset"]
+                session._atomic_write_json(self.dir / "session.json", info)
+                self.agent.load_prompt()
+                self.say(f"System prompt set to {saved['label']} (for this session and new ones).", "dim")
+            else:
+                self.say(f"System prompt set to {saved['label']} for new sessions (/new starts one). "
+                         "This session keeps its current prompt.", "dim")
+
+        def edit_in_editor(initial: str, base_preset: str) -> None:
+            editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or (
+                "notepad" if sys.platform == "win32" else "vi")
+            with tempfile.TemporaryDirectory(prefix="freehand-prompt-") as td:
+                path = Path(td) / "prompt.md"
+                path.write_text(initial, encoding="utf-8", newline="\n")
+                before = path.read_bytes()
+                subprocess.call(osutil.resolve_command(osutil.split_command(editor) + [str(path)]))
+                if self.log is not None:              # the editor may have left the alternate screen
+                    sys.stdout.write("\x1b[?1049h")
+                    sys.stdout.flush()
+                if not path.exists() or path.read_bytes() == before:
+                    self.say("System prompt unchanged.", "dim")
+                    return
+                edited = path.read_text(encoding="utf-8", errors="replace")
+            try:
+                saved = session.save_prompt_settings(preset=base_preset, custom=edited)
+            except ValueError as exc:
+                self.say(str(exc), "err")
+                return
+            apply(saved)
+
+        low = arg.lower()
+        if low == "show":
+            this_preset = session.info(self.dir).get("prompt_preset") or prompts.DEFAULT_PRESET
+            note = (f" (this session: {prompts.label(this_preset)})"
+                    if this_preset != current["preset"] else "")
+            self.renderer.info(Text(f"New sessions: {current['label']}{note}\n\n{current['text'].rstrip()}"))
+            return
+        if low == "reset":
+            apply(session.save_prompt_settings(reset=True))
+            return
+        if low == "edit":
+            edit_in_editor(current["text"], current["base_preset"])
+            return
+        if low in prompts.PRESET_ORDER:
+            apply(session.save_prompt_settings(preset=low))
+            return
+        if arg:
+            self.say(f"Usage: /prompt [{'|'.join(prompts.PRESET_ORDER)}|edit|show|reset]", "dim")
+            return
+        presets = current["presets"]
+        rows = [(p["name"], p["description"] + ("  current" if current["preset"] == p["id"] else ""))
+                for p in presets]
+        rows.append(("Edit custom prompt…",
+                     "open the system prompt in $EDITOR" + ("  current" if current["customized"] else "")))
+        if current["preset"] != prompts.DEFAULT_PRESET:
+            rows.append(("Reset to default (Coding)", "restore the built-in coding agent prompt"))
+        initial = (prompts.PRESET_ORDER.index(current["preset"])
+                   if current["preset"] in prompts.PRESET_ORDER else len(presets))
+        pick = self.select("System prompt for new sessions", rows, initial=initial, filterable=False,
+                           subtitle="Applies to new sessions (and this one before your first message)")
+        if pick is None:
+            return
+        if pick < len(presets):
+            apply(session.save_prompt_settings(preset=presets[pick]["id"]))
+        elif pick == len(presets):
+            edit_in_editor(current["text"], current["base_preset"])
+        else:
+            apply(session.save_prompt_settings(reset=True))
 
     def permissions(self) -> dict[str, Any]:
         """The boundary this session runs in, for a session that takes its place (/new, a new sign-in)."""

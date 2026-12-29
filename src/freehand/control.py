@@ -21,7 +21,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
-from freehand import attachments, export, hooks, inputs, questions, session, subagents, ui
+from freehand import attachments, export, hooks, inputs, prompts, questions, session, subagents, ui
 from freehand.runtime import imagefiles, osutil
 from freehand.runtime.agent import Agent, Cancelled, Resume, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -530,6 +530,8 @@ class Controller:
                 "usage": usage,
                 "last_turn": self.last_turn_preview(),
                 "image_max_bytes": attachments.budget(cfg),
+                "prompt_preset": info.get("prompt_preset") or prompts.DEFAULT_PRESET,
+                "prompt_label": prompts.label(info.get("prompt_preset")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
                 "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
                 "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
@@ -1426,6 +1428,11 @@ class Controller:
         for name in ("config.json", "prompt.md", "snapshots.json"):
             if (self.dir / name).exists():
                 shutil.copy2(self.dir / name, d / name)
+        src_preset = session.info(self.dir).get("prompt_preset")
+        if src_preset:
+            branched = session._header(d)
+            branched["prompt_preset"] = src_preset
+            session._atomic_write_json(d / "session.json", branched)
         for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
             if (self.dir / name).is_dir():
                 shutil.copytree(self.dir / name, d / name)
@@ -1510,8 +1517,12 @@ class Controller:
         tokens = self.agent.meta.get("last_context_tokens") or 0
         for r in rows:                               # the API counts tokens for the whole; an item gets its share
             r["tokens"] = round(tokens * r["chars"] / total) if tokens else round(r["chars"] / 4)
+        info = session.info(self.dir)
+        preset = info.get("prompt_preset") or prompts.DEFAULT_PRESET
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
                 "path": str(self.dir / "transcript.json"),
+                "prompt_preset": preset, "prompt_label": prompts.label(preset),
+                "prompt": session.base_prompt(self.dir),
                 "usage": self._usage_summary(include_breakdown=True)}
 
     def move(self, connection: Any, model: Any) -> None:

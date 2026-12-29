@@ -95,6 +95,7 @@ sharing.
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
 | `/context` | open the model's editable transcript in `$EDITOR` |
+| `/prompt` | choose a system prompt preset (`coding`, `creative`, `research`) or edit a custom prompt for new sessions |
 | `/skills` | the skills this folder's sessions are told about |
 | `/add-dir` | add a folder to this project's `@` file completion (optional path argument) |
 | `/remove-dir` | remove an additional folder from this project's `@` file completion (optional path argument) |

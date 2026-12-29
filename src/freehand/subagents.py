@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import session
+from freehand import prompts, session
 from freehand.runtime import osutil
 from freehand.runtime.agent import Cancelled
 
@@ -305,6 +305,9 @@ class SubagentHost:
             "task": task[:400],
             "created_at": time.time(),
         }
+        parent_prompt = session.base_prompt(parent_dir) if (parent_dir / "prompt.md").is_file() else None
+        raw_preset = parent_info.get("prompt_preset")
+        parent_preset = raw_preset if raw_preset in prompts.PRESET_ORDER else None
         child_dir = session.create(
             child_cwd,
             interactive=False,
@@ -312,6 +315,8 @@ class SubagentHost:
             project=project,
             web=self.web,
             subagent=subagent_info,
+            prompt_preset=parent_preset,
+            system_prompt=parent_prompt if parent_prompt and parent_prompt.strip() else None,
         )
         chosen_title = session.clean_title(title) if title else session.clip_title(task.splitlines()[0].strip(), 60)
         if chosen_title:

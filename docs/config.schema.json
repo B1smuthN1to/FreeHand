@@ -227,6 +227,14 @@
         }
       }
     },
+    "system_prompt_preset": {
+      "description": "Built-in system prompt preset for new sessions when system_prompt is unset.",
+      "enum": ["coding", "creative", "research"], "default": "coding"
+    },
+    "system_prompt": {
+      "description": "Custom base system prompt text for new sessions. Overrides system_prompt_preset when set.",
+      "type": ["string", "null"], "default": null
+    },
     "instruction_fallbacks": {
       "description": "Alternative instruction files if AGENTS.md is absent. Use [] to disable.",
       "type": "array", "items": { "type": "string" }, "default": ["CLAUDE.md"]
